@@ -74,6 +74,50 @@ static const Cv610SensorMode g_imx335_2l_modes[] = {
 	  "2560x1440p60 RAW10 2-lane window, no V-flip", 9 },
 };
 
+/* ---- OS02K10 on the Caddx Ascent: 1920x1080, three rates ----------------
+ *
+ * Reverse-engineered from the Ascent's stock firmware (ar_ldyhs_sky), see
+ * documentation/os02k10/OS02K10_ASCENT_REGISTER_RE.md.  sensor_clock_hz is 0
+ * (leave the clock as the loader set it): the sysfs knob sensor_clock_select()
+ * writes belongs to another bring-up's module set, and whether this board's
+ * MCLK is software-set at all is unconfirmed.  The ISP bin also sets the
+ * sensor rate: a 60 fps bin holds the 100 fps mode at 60. */
+static const Cv610SensorMode g_os02k10_modes[] = {
+	{ 1920, 1080,  50, 10, 0u, "OS02K10 1080p50 RAW10", 0 },
+	{ 1920, 1080,  60, 10, 0u, "OS02K10 1080p60 RAW10", 0 },
+	{ 1920, 1080, 100, 10, 0u, "OS02K10 1080p100 RAW10", 0 },
+};
+
+/* The Ascent's capture graph, as its stock firmware builds it (Cv610Board). */
+static const Cv610Board g_ascent_board = {
+	.mipi_dev = 1,
+	.lane_divide_2_2 = 1,
+	.vi_dev = 1,
+	.vi_comp_mask0 = 0xFFF00000u,
+	.vi_data_seq_yvyu = 1,
+	.online_fusion_grp = 1,
+	.vpss_grp_rate_match = 1,
+	.vi_vpss_early_end = 1,
+	.venc_chn = 1,
+	.venc_by_slice = 1,
+	.venc_idr_at_start = 1,
+};
+
+/* The IMX662 bring-up board, and every row without a board of its own. */
+static const Cv610Board g_default_board = {
+	.mipi_dev = 0,
+	.lane_divide_2_2 = 0,
+	.vi_dev = 0,
+	.vi_comp_mask0 = 0xFFC00000u,
+	.vi_data_seq_yvyu = 0,
+	.online_fusion_grp = 0,
+	.vpss_grp_rate_match = 0,
+	.vi_vpss_early_end = 0,
+	.venc_chn = 0,
+	.venc_by_slice = 0,
+	.venc_idr_at_start = 0,
+};
+
 #define TABLE(t) (t), (sizeof(t) / sizeof((t)[0]))
 #define LANES_4 { 0, 1, 2, 3 }
 
@@ -82,14 +126,26 @@ static const Cv610SensorMode g_imx335_2l_modes[] = {
  * can never stand in for it.  IMX335 is the image's. */
 static const Cv610Sensor g_sensors[] = {
 	{ "imx662", "/usr/lib/cv610/libsns_imx662.so", "g_sns_imx662_obj", 662,
-	  TABLE(g_imx662_modes), LANES_4 },
+	  TABLE(g_imx662_modes), LANES_4, NULL, 0 },
 	{ "imx335", "/usr/lib/sensors/libsns_imx335.so", "g_sns_imx335_obj", 335,
-	  TABLE(g_imx335_modes), LANES_4 },
+	  TABLE(g_imx335_modes), LANES_4, NULL, 0 },
 	/* Lanes 0 and 2, not 0 and 1: where the measured board's data arrives,
 	 * with PHY lanes 1 and 3 idle. */
 	{ "imx335_2l", "/usr/lib/sensors/libsns_imx335.so", "g_sns_imx335_obj",
-	  335, TABLE(g_imx335_2l_modes), { 0, 2, -1, -1 } },
+	  335, TABLE(g_imx335_2l_modes), { 0, 2, -1, -1 }, NULL, 0 },
+	/* Waybeam's own plugin (sensors/cv610/os02k10), on the Ascent: PHY
+	 * lanes 1 and 3 of the 2+2 split (stock /proc/umap/mipi_rx: port 1,
+	 * lane_id 1,3,-1,-1).  210 is OS02K10_ID in os02k10_cmos.h.  BGGR (3)
+	 * is the stock tuning .bin's bayer_format; with RGGB the Ascent's
+	 * picture had red and blue swapped (bench 2026-12-05). */
+	{ "os02k10", "/usr/lib/sensors/libsns_os02k10.so", "g_sns_os02k10_obj",
+	  210, TABLE(g_os02k10_modes), { 1, 3, -1, -1 }, &g_ascent_board, 3 },
 };
+
+const Cv610Board *cv610_sensor_board(const Cv610Sensor *sensor)
+{
+	return sensor && sensor->board ? sensor->board : &g_default_board;
+}
 
 const Cv610Sensor *cv610_sensor_find(const char *name)
 {

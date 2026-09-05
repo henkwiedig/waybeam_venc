@@ -49,7 +49,12 @@
 
 #define CV610_VPSS_GRP 0
 #define CV610_VPSS_CHN 0
-#define CV610_VENC_CHN 0
+/* The stream's VENC channel: the sensor row's board names it
+ * (Cv610Board.venc_chn; the Ascent encodes on 1, as its stock firmware does,
+ * the bring-up board on 0).  Set once in cv610_prepare(), before any thread
+ * that reads it starts. */
+static ot_venc_chn g_cv610_venc_chn;
+#define CV610_VENC_CHN g_cv610_venc_chn
 #define CV610_FRAME_RING_SLOTS 8
 #define CV610_FRAME_RING_BYTES (512u * 1024u)
 
@@ -2329,8 +2334,13 @@ static int cv610_venc_start(Cv610RunnerContext *ctx)
 		((ctx->pipeline.out_width * ctx->pipeline.out_height * 3 / 4) + 63) & ~63u;
 	attr.venc_attr.profile = 0;
 	/* Early slice output (video0.low_latency) is refused by the SDK unless
-	 * the channel is created stream-by-slice; it cannot change later. */
-	attr.venc_attr.is_by_frame = enc.slice.early_output ? TD_FALSE : TD_TRUE;
+	 * the channel is created stream-by-slice; it cannot change later.  A
+	 * board whose stock firmware runs by_frame=n (Cv610Board.venc_by_slice:
+	 * a by_frame channel on the Ascent never showed a nonzero cur_packs)
+	 * is created that way always. */
+	attr.venc_attr.is_by_frame = (enc.slice.early_output ||
+		cv610_sensor_board(ctx->pipeline.sensor)->venc_by_slice) ?
+		TD_FALSE : TD_TRUE;
 	ctx->early_output = enc.slice.early_output ? 1 : 0;
 	attr.venc_attr.pic_width = ctx->pipeline.out_width;
 	attr.venc_attr.pic_height = ctx->pipeline.out_height;
@@ -2444,6 +2454,10 @@ static int cv610_venc_start(Cv610RunnerContext *ctx)
 	if (ss_mpi_sys_bind(&source, &destination) != TD_SUCCESS)
 		return -1;
 	ctx->venc_bound = 1;
+	/* Cv610Board.venc_idr_at_start: a keyframe for the receiver now, not at
+	 * the next GOP boundary. */
+	if (cv610_sensor_board(ctx->pipeline.sensor)->venc_idr_at_start)
+		(void)ss_mpi_venc_request_idr(CV610_VENC_CHN, TD_TRUE);
 
 	/* JPEG snapshot: a second consumer on the source the main channel just
 	 * bound, registered only now so it can never join a source that failed
@@ -2677,6 +2691,7 @@ static int cv610_prepare(void *opaque)
 	 * contract star6e_pipeline.c fulfils after sensor_select(). */
 	venc_api_set_sensor_info(0, mode_index, cfg->sensor.index);
 	ctx->pipeline.sensor = sensor;
+	g_cv610_venc_chn = (ot_venc_chn)cv610_sensor_board(sensor)->venc_chn;
 	ctx->pipeline.sns_mode = mode->sns_mode;
 	ctx->pipeline.width = mode->width;
 	ctx->pipeline.height = mode->height;
@@ -2685,7 +2700,7 @@ static int cv610_prepare(void *opaque)
 	ctx->pipeline.keep_aspect = cfg->isp.keep_aspect ? 1 : 0;
 	ctx->pipeline.fps = mode->fps;
 	ctx->pipeline.data_rate_x2 = 0;
-	ctx->pipeline.bayer = 0;
+	ctx->pipeline.bayer = sensor->bayer;
 	ctx->pipeline.mirror = cfg->image.mirror ? 1 : 0;
 	ctx->pipeline.flip = cfg->image.flip ? 1 : 0;
 	ctx->pipeline.raw_bit = (int)mode->raw_bit;

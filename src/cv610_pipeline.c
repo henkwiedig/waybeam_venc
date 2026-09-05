@@ -44,7 +44,6 @@
 
 #define MIPI_DEV_NODE       "/dev/ot_mipi_rx"
 
-#define VI_DEV              0
 #define VI_PIPE             0
 #define VI_CHN              0
 #define VPSS_GRP            0
@@ -97,6 +96,19 @@ typedef struct {
 static volatile sig_atomic_t g_stop;
 static pthread_t    g_isp_thread;
 static int          g_isp_thread_ok;
+
+/* The board the graph runs on (Cv610Board), from the sensor row
+ * cv610_pipeline_start() was given; the IMX662 bring-up board until then, so
+ * a teardown before any start still names the right VI device. */
+static const Cv610Board *g_board;
+
+static const Cv610Board *pipeline_board(void)
+{
+	return g_board ? g_board : cv610_sensor_board(NULL);
+}
+
+/* The VI device the board's MIPI combo lands on (the Ascent: 1). */
+#define VI_DEV              (pipeline_board()->vi_dev)
 
 static void *isp_thread_fn(void *arg)
 {
@@ -167,10 +179,14 @@ static int sensor_clock_select(uint32_t hz, uint32_t fps)
 static int mipi_setup(const Cv610PipelineRuntimeConfig *c)
 {
 	combo_dev_attr_t attr;
-	combo_dev_t      dev = 0;
+	combo_dev_t      dev = (combo_dev_t)pipeline_board()->mipi_dev;
 	sns_clk_source_t clk = 0;
 	sns_rst_source_t rst = 0;
-	lane_divide_mode_t hs = LANE_DIVIDE_MODE_0;
+	/* 1 is the kernel's "2lane+2lane"; this SDK's include/mipi.h comes from
+	 * another vendor fork than the kernel's ot_mipi_rx.h and has no name
+	 * for it. */
+	lane_divide_mode_t hs = pipeline_board()->lane_divide_2_2 ?
+		(lane_divide_mode_t)1 : LANE_DIVIDE_MODE_0;
 	int fd, i, lanes = 0;
 
 	memset(&attr, 0, sizeof(attr));
@@ -361,14 +377,15 @@ static int vi_setup(const Cv610PipelineRuntimeConfig *c)
 	memset(&dev_attr, 0, sizeof(dev_attr));
 	dev_attr.intf_mode          = OT_VI_INTF_MODE_MIPI;
 	dev_attr.work_mode          = OT_VI_WORK_MODE_MULTIPLEX_1;
-	dev_attr.component_mask[0]  = 0xFFC00000;
+	dev_attr.component_mask[0]  = pipeline_board()->vi_comp_mask0;
 	dev_attr.component_mask[1]  = 0x0;
 	dev_attr.scan_mode          = OT_VI_SCAN_PROGRESSIVE;
 	dev_attr.ad_chn_id[0]       = -1;
 	dev_attr.ad_chn_id[1]       = -1;
 	dev_attr.ad_chn_id[2]       = -1;
 	dev_attr.ad_chn_id[3]       = -1;
-	dev_attr.data_seq           = OT_VI_DATA_SEQ_YUYV;
+	dev_attr.data_seq           = pipeline_board()->vi_data_seq_yvyu ?
+		OT_VI_DATA_SEQ_YVYU : OT_VI_DATA_SEQ_YUYV;
 	dev_attr.data_type          = OT_VI_DATA_TYPE_RAW;
 	dev_attr.data_reverse       = TD_FALSE;
 	dev_attr.in_size.width      = c->width;
@@ -378,6 +395,22 @@ static int vi_setup(const Cv610PipelineRuntimeConfig *c)
 	CV610_CHECK(ss_mpi_vi_set_dev_attr(VI_DEV, &dev_attr));
 	CV610_CHECK(ss_mpi_vi_enable_dev(VI_DEV));
 	CV610_CHECK(ss_mpi_vi_bind(VI_DEV, VI_PIPE));
+
+	/* Cv610Board.online_fusion_grp: name the pipe as a trivial (one pipe,
+	 * no WDR) fusion group, as the stock Ascent firmware always does, even
+	 * linear.  Without it the Ascent's online VPSS accepted every frame
+	 * ("start_suc") and faulted it ("frame_err") one for one, while VI
+	 * captured fine. */
+	if (pipeline_board()->online_fusion_grp) {
+		ot_vi_wdr_fusion_grp_attr fusion_attr;
+
+		memset(&fusion_attr, 0, sizeof(fusion_attr));
+		fusion_attr.wdr_mode     = OT_WDR_MODE_NONE;
+		fusion_attr.cache_line   = c->height;
+		fusion_attr.pipe_id[0]   = VI_PIPE;
+		fusion_attr.pipe_reverse = TD_FALSE;
+		CV610_CHECK(ss_mpi_vi_set_wdr_fusion_grp_attr(VI_PIPE, &fusion_attr));
+	}
 
 	memset(&pipe_attr, 0, sizeof(pipe_attr));
 	pipe_attr.pipe_bypass_mode = OT_VI_PIPE_BYPASS_NONE;
@@ -392,6 +425,18 @@ static int vi_setup(const Cv610PipelineRuntimeConfig *c)
 	pipe_attr.frame_rate_ctrl.dst_frame_rate = OT_VI_INVALID_FRAME_RATE;
 
 	CV610_CHECK(ss_mpi_vi_create_pipe(VI_PIPE, &pipe_attr));
+	/* Cv610Board.vi_vpss_early_end: the stock Ascent firmware's
+	 * do_init_vi_vpss() interrupts at EARLY_END, height - 100, on the VI
+	 * pipe and on the VPSS group (vpss_setup()), even linear; the SDK
+	 * default is START at line 0. */
+	if (pipeline_board()->vi_vpss_early_end) {
+		ot_frame_interrupt_attr int_attr;
+
+		memset(&int_attr, 0, sizeof(int_attr));
+		int_attr.interrupt_type = OT_FRAME_INTERRUPT_EARLY_END;
+		int_attr.early_line     = c->height - 100u;
+		CV610_CHECK(ss_mpi_vi_set_pipe_frame_interrupt_attr(VI_PIPE, &int_attr));
+	}
 	/* The ISP's mem_init queries pipe size from VI, so the pipe must exist. */
 	CV610_CHECK(ss_mpi_vi_start_pipe(VI_PIPE));
 	return 0;
@@ -478,7 +523,20 @@ static int vi_start_chn(const Cv610PipelineRuntimeConfig *c)
 		crop.rect.y = precrop.y;
 		crop.rect.width = precrop.w;
 		crop.rect.height = precrop.h;
-		CV610_CHECK(ss_mpi_vi_set_pipe_post_crop(VI_PIPE, &crop));
+		/* The pipe was just created, so a refused disable leaves no
+		 * stale crop behind; only a refused crop is fatal.  The Ascent's
+		 * online group refused a disabled VPSS group crop the same way,
+		 * so do not let the same refusal here stop a board that never
+		 * crops. */
+		if (cropping) {
+			CV610_CHECK(ss_mpi_vi_set_pipe_post_crop(VI_PIPE, &crop));
+		} else {
+			td_s32 crop_ret = ss_mpi_vi_set_pipe_post_crop(VI_PIPE, &crop);
+
+			if (crop_ret != TD_SUCCESS)
+				printf("  note VI post crop disable refused (0x%x), "
+					"pipe is new\n", (unsigned)crop_ret);
+		}
 		if (cropping)
 			printf("  ok  aspect crop %ux%u+%u+%u of %ux%u -> %ux%u\n",
 				(unsigned)precrop.w, (unsigned)precrop.h,
@@ -487,6 +545,21 @@ static int vi_start_chn(const Cv610PipelineRuntimeConfig *c)
 	}
 
 	CV610_CHECK(ss_mpi_vi_enable_chn(VI_PIPE, VI_CHN));
+
+	/* 3DNR, part of the same stock Ascent online bundle as the fusion group
+	 * (Cv610Board.online_fusion_grp).  After the channel is enabled: right
+	 * after start_pipe it fails OT_ERR_NOT_CFG (0xa010800b), and stock
+	 * calls it here too. */
+	if (pipeline_board()->online_fusion_grp) {
+		ot_3dnr_attr nr_attr;
+
+		memset(&nr_attr, 0, sizeof(nr_attr));
+		nr_attr.enable         = TD_TRUE;
+		nr_attr.nr_type        = OT_NR_TYPE_VIDEO_NORM;
+		nr_attr.compress_mode  = OT_COMPRESS_MODE_NONE;
+		nr_attr.nr_motion_mode = OT_NR_MOTION_MODE_NORM;
+		CV610_CHECK(ss_mpi_vi_set_pipe_3dnr_attr(VI_PIPE, &nr_attr));
+	}
 
 	/* isp_mem_init asks the VI kernel export vi_get_pipe_hdr_attr() for this
 	 * pipe's dynamic range.  On CV610 that export reads physical channel 0's
@@ -699,6 +772,20 @@ static int vpss_setup(const Cv610PipelineRuntimeConfig *c)
 	ot_vpss_chn_attr chn_attr;
 	ot_mpp_chn src;
 	ot_mpp_chn dst;
+	const Cv610Board *b = pipeline_board();
+	/* video0.low_latency's one slice height, else the stock Ascent's 128
+	 * lines when the board runs its early-end bundle, else whole frames. */
+	uint32_t low_delay = c->low_delay_lines ? c->low_delay_lines :
+		b->vi_vpss_early_end ? 128u : 0u;
+
+	if (b->vi_vpss_early_end) {
+		ot_frame_interrupt_attr int_attr;
+
+		memset(&int_attr, 0, sizeof(int_attr));
+		int_attr.interrupt_type = OT_FRAME_INTERRUPT_EARLY_END;
+		int_attr.early_line     = c->height - 100u;
+		CV610_CHECK(ss_mpi_vpss_set_grp_frame_interrupt_attr(VPSS_GRP, &int_attr));
+	}
 
 	memset(&grp_attr, 0, sizeof(grp_attr));
 	grp_attr.max_width     = c->width;
@@ -706,8 +793,11 @@ static int vpss_setup(const Cv610PipelineRuntimeConfig *c)
 	grp_attr.pixel_format  = OT_PIXEL_FORMAT_YVU_SEMIPLANAR_420;
 	grp_attr.dynamic_range = OT_DYNAMIC_RANGE_SDR8;
 	grp_attr.dei_mode      = OT_VPSS_DEI_MODE_OFF;
-	grp_attr.frame_rate.src_frame_rate = -1;
-	grp_attr.frame_rate.dst_frame_rate = -1;
+	/* Cv610Board.vpss_grp_rate_match: the stock Ascent group runs at the
+	 * capture rate (/proc/umap/vpss src/dst 60); with -1/-1 its frame_err
+	 * tracked start_suc too. */
+	grp_attr.frame_rate.src_frame_rate = b->vpss_grp_rate_match ? (int)c->fps : -1;
+	grp_attr.frame_rate.dst_frame_rate = b->vpss_grp_rate_match ? (int)c->fps : -1;
 	CV610_CHECK(ss_mpi_vpss_create_grp(VPSS_GRP, &grp_attr));
 
 	memset(&chn_attr, 0, sizeof(chn_attr));
@@ -731,20 +821,20 @@ static int vpss_setup(const Cv610PipelineRuntimeConfig *c)
 	CV610_CHECK(ss_mpi_vpss_set_chn_attr(VPSS_GRP, VPSS_CHN, &chn_attr));
 	CV610_CHECK(ss_mpi_vpss_enable_chn(VPSS_GRP, VPSS_CHN));
 	CV610_CHECK(ss_mpi_vpss_start_grp(VPSS_GRP));
-	if (c->low_delay_lines > 0) {
+	if (low_delay > 0) {
 		ot_low_delay_info ld;
 
 		memset(&ld, 0, sizeof(ld));
 		ld.enable = TD_TRUE;
-		ld.line_cnt = c->low_delay_lines;
+		ld.line_cnt = low_delay;
 		ld.one_buf_en = TD_FALSE;
 		CV610_CHECK(ss_mpi_vpss_set_chn_low_delay(VPSS_GRP, VPSS_CHN, &ld));
 		memset(&ld, 0, sizeof(ld));
 		CV610_CHECK(ss_mpi_vpss_get_chn_low_delay(VPSS_GRP, VPSS_CHN, &ld));
-		if (!ld.enable || ld.line_cnt != c->low_delay_lines) {
+		if (!ld.enable || ld.line_cnt != low_delay) {
 			fprintf(stderr, "ERROR: VPSS low delay readback en=%u lines=%u, "
 				"wanted %u\n", (unsigned)ld.enable,
-				(unsigned)ld.line_cnt, (unsigned)c->low_delay_lines);
+				(unsigned)ld.line_cnt, (unsigned)low_delay);
 			return -1;
 		}
 		printf("  ok  VPSS low delay %u lines\n", (unsigned)ld.line_cnt);
@@ -840,6 +930,7 @@ int cv610_pipeline_start(const Cv610PipelineConfig *config)
 	c.flip = config->flip ? 1 : 0;
 	c.sensor = config->sensor;
 	c.low_delay_lines = config->low_delay_lines;
+	g_board = cv610_sensor_board(config->sensor);
 	g_stop = 0;
 
 	printf("== cv610 sys/vb ==\n");

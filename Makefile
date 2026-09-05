@@ -55,6 +55,10 @@ CV610_CC_SUBMAKE := $(if $(findstring /,$(CV610_CC)),$(abspath $(CV610_CC)),$(CV
 # when it does not.  A craft without it boots normally; the import warns and
 # no-ops.  Override with CV610_PQ_LIB=/path/to/libbin.so.
 CV610_PQ_LIB ?= ../hisilicon/vendor/pq/libbin.so
+# The sensor plugin this CV610 build compiles and stages (sensors/cv610/<name>).
+# The daemon picks the sensor and its board wiring at run time from $SENSOR
+# (src/cv610_modes.c); this only says which plugin the image carries.
+CV610_SENSOR_PLUGIN ?= imx662
 
 OUT_DIR := out/$(SOC_BUILD)
 OBJ_DIR := $(OUT_DIR)/obj
@@ -181,6 +185,9 @@ SOC_CFLAGS := -I$(CV610_SDK_INC)/kernel/include/hi3516cv6xx \
 	-I$(CV610_SDK_INC)/libraries/isp/include/hi3516cv6xx/ext_inc
 SOC_DEFS := -DPLATFORM_CV610 -DHAVE_BACKEND_CV610=1 \
 	-DHAVE_CV610_HTTP_API=1
+ifeq ($(filter $(CV610_SENSOR_PLUGIN),imx662 os02k10),)
+$(error Unsupported CV610_SENSOR_PLUGIN '$(CV610_SENSOR_PLUGIN)'; expected 'imx662' or 'os02k10')
+endif
 SOC_LDFLAGS := -Wl,--allow-shlib-undefined
 # The vendor libopus.so has no SONAME, so the binary must NEED "libopus.so".
 # Linked against a SONAME'd buildroot opus it NEEDs libopus.so.0 instead, and
@@ -222,6 +229,7 @@ help:
 	@echo "  make build       Build standalone binaries (default, SOC_BUILD=star6e)"
 	@echo "  make build SOC_BUILD=maruko"
 	@echo "  make build SOC_BUILD=cv610 CV610_CC=... CV610_SDK_INC=... CV610_SDK_LIB=..."
+	@echo "  make build SOC_BUILD=cv610 CV610_SENSOR_PLUGIN=os02k10 ...  (default: imx662)"
 	@echo "  make lint        Fast warning check (-Wall -Werror, compile only)"
 	@echo "  make qr-decode   Build the freestanding QR decoder for SOC_BUILD"
 	@echo "  make unix-dgram-consumer Build the target-local unix:// RTP test consumer"
@@ -238,7 +246,7 @@ help:
 	@echo "  make toolchain-maruko Ensure Maruko cross-toolchain is present"
 	@echo "  make toolchain-cv610 Ensure CV610 cross-toolchain is present"
 	@echo "  make cv610-sdk Validate the external CV610 compiler, headers, and libraries"
-	@echo "  make sensor-cv610 Build the CV610 IMX662 userspace sensor plugin"
+	@echo "  make sensor-cv610 CV610_SENSOR_PLUGIN=imx662|os02k10  Build the CV610 userspace sensor plugin"
 	@echo "  make ksrc-maruko KSRC_MARUKO=/path/to/kernel  Validate Infinity6C kernel source tree"
 	@echo "  make drivers-maruko KSRC_MARUKO=/path/to/kernel  Build sensors/maruko/sensor_imx*_maruko.ko"
 	@echo "  make ksrc-star6e KSRC_STAR6E=/path/to/kernel  Validate Infinity6E 4.9.84 kernel source tree"
@@ -415,10 +423,15 @@ stage: build qr-decode
 		fi; \
 	fi
 	@set -e; if [ "$(SOC_BUILD)" = "cv610" ]; then \
-		$(MAKE) sensor-cv610 SOC_BUILD=cv610 \
+		$(MAKE) sensor-cv610 SOC_BUILD=cv610 CV610_SENSOR_PLUGIN=$(CV610_SENSOR_PLUGIN) \
 			CV610_CC="$(CV610_CC)" CV610_SDK_INC="$(CV610_SDK_INC)"; \
 		mkdir -p $(OUT_DIR)/cv610; \
-		cp -f sensors/cv610/imx662/libsns_imx662.so $(OUT_DIR)/cv610/; \
+		if [ "$(CV610_SENSOR_PLUGIN)" = "imx662" ]; then \
+			cp -f sensors/cv610/imx662/libsns_imx662.so $(OUT_DIR)/cv610/; \
+		else \
+			mkdir -p $(OUT_DIR)/sensors; \
+			cp -f sensors/cv610/$(CV610_SENSOR_PLUGIN)/libsns_$(CV610_SENSOR_PLUGIN).so $(OUT_DIR)/sensors/; \
+		fi; \
 		cp -f config/waybeam.default.cv610.json $(OUT_DIR)/waybeam.json; \
 		cp -f init.d/S95waybeam.cv610 $(OUT_DIR)/S95waybeam; \
 		chmod +x $(OUT_DIR)/S95waybeam; \
@@ -656,7 +669,7 @@ cv610-sdk: toolchain-cv610
 	}
 
 sensor-cv610: cv610-sdk
-	$(MAKE) -C sensors/cv610/imx662 \
+	$(MAKE) -C sensors/cv610/$(CV610_SENSOR_PLUGIN) \
 		CV610_CC="$(CV610_CC_SUBMAKE)" CV610_SDK_INC="$(abspath $(CV610_SDK_INC))"
 
 # ── Maruko drivers ────────────────────────────────────────────────────
@@ -819,3 +832,4 @@ clean:
 	rm -f .build_soc
 	$(MAKE) -C sensors/cv610/imx662 clean
 	$(MAKE) -C drivers/cv610 clean
+	$(MAKE) -C sensors/cv610/os02k10 clean

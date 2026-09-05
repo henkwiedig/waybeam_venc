@@ -28,6 +28,48 @@ typedef struct {
 
 #define CV610_SENSOR_LANES_MAX 4
 
+/* How a board wires and drives the capture graph, beyond the lane map.  A
+ * sensor row without one (board NULL) runs the IMX662 bring-up board's
+ * graph: MIPI combo 0 as one 4-lane link, VI dev 0, VENC channel 0.
+ *
+ * The values for the Caddx Ascent (OS02K10) are the stock firmware's, read
+ * from its /proc/umap/{mipi_rx,vi,vpss,venc} and its do_init_vi_vpss() (see
+ * documentation/os02k10/OS02K10_ASCENT_REGISTER_RE.md); each field says
+ * what went wrong on the Ascent without it. */
+typedef struct {
+	/* MIPI combo device, and whether the PHY is split into two 2-lane
+	 * ports ("2+2", lane_divide_mode_t 1) instead of one 4-lane link.  The
+	 * Ascent's OS02K10 sits on combo 1 of the 2+2 split, which only takes
+	 * the odd PHY lanes (its row's lane_id is { 1, 3 }). */
+	int mipi_dev;
+	int lane_divide_2_2;
+	/* VI device the combo lands on, its component mask and its data
+	 * sequence (YVYU instead of YUYV: a board choice, data_type stays
+	 * raw). */
+	int vi_dev;
+	uint32_t vi_comp_mask0;
+	int vi_data_seq_yvyu;
+	/* Name the pipe as a single-pipe, non-WDR fusion group and turn the
+	 * pipe's 3DNR on.  Without the group VPSS took every online frame
+	 * ("start_suc") and faulted it ("frame_err") one for one. */
+	int online_fusion_grp;
+	/* The VPSS group runs at the capture rate instead of -1/-1; with -1/-1
+	 * frame_err tracked start_suc too. */
+	int vpss_grp_rate_match;
+	/* VI pipe and VPSS group interrupt at EARLY_END, height - 100, and the
+	 * VPSS channel hands rows on after 128 lines, as stock does. */
+	int vi_vpss_early_end;
+	/* VENC channel the stream is encoded on (stock Ascent: 1), and whether
+	 * the channel may be created by-frame: stock runs by_frame=n, and a
+	 * by_frame channel never showed a nonzero cur_packs on the Ascent while
+	 * VEDU_0 kept encoding. */
+	int venc_chn;
+	int venc_by_slice;
+	/* Request an IDR right after the VENC bind instead of waiting for the
+	 * first GOP boundary. */
+	int venc_idr_at_start;
+} Cv610Board;
+
 /* One sensor the CV610 backend drives: the userspace plugin it dlopens, what
  * the ISP binds it as, how the board routes its lanes, and its modes.  Adding
  * a sensor is one row in cv610_modes.c plus its mode table. */
@@ -44,7 +86,18 @@ typedef struct {
 	 * the part's: the same sensor on a board that routes fewer lanes is its
 	 * own row, with the modes that many lanes can carry. */
 	int8_t lane_id[CV610_SENSOR_LANES_MAX];
+	/* The rest of the board's wiring; NULL = cv610_board_default(). */
+	const Cv610Board *board;
+	/* ot_isp_bayer_format of the RAW the part delivers (0 RGGB, 1 GRBG,
+	 * 2 GBRG, 3 BGGR).  The ISP debayers by it; a wrong phase swaps red and
+	 * blue.  A tuning .bin cannot correct it: cv610_pq_bin keeps the
+	 * pipeline's ISP mode over the .bin's. */
+	int bayer;
 } Cv610Sensor;
+
+/* sensor->board, or the IMX662 bring-up board's graph when the row has none
+ * (or sensor is NULL).  Never NULL. */
+const Cv610Board *cv610_sensor_board(const Cv610Sensor *sensor);
 
 /* The sensor with this name, ignoring case, or NULL. */
 const Cv610Sensor *cv610_sensor_find(const char *name);
