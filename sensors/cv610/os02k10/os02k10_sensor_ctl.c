@@ -157,16 +157,35 @@ td_void os02k10_restart(ot_vi_pipe vi_pipe)
 
 td_void os02k10_mirror_flip(ot_vi_pipe vi_pipe, ot_isp_sns_mirrorflip_type sns_mirror_flip)
 {
-	/* Only the default (normal, angle=0) orientation is confirmed against
-	 * real hardware — see the OS02K10_REG_FORMAT1/2 comment in the header.
-	 * Any non-normal request reproduces the recovered init value rather
-	 * than guessing at the alternate 0x0c encoding. */
-	if (sns_mirror_flip == ISP_SNS_NORMAL) {
-		(td_void)os02k10_write_register(vi_pipe, OS02K10_REG_FORMAT1, 0x02);
-		(td_void)os02k10_write_register(vi_pipe, OS02K10_REG_FORMAT2, 0x00);
-	} else {
-		isp_err_trace("OS02K10: mirror/flip mode %d not confirmed against hardware, ignoring\n",
-					  sns_mirror_flip);
+	/* Confirmed against the vendor's own decompiled init table
+	 * (cmos_2or4lane_10bit_linear_init-equivalent in ar_ldyhs_sky): it
+	 * writes FORMAT1 as exactly 0x02 (angle==0) or 0x0c (angle==180,
+	 * i.e. mirror+flip together), FORMAT2 always 0x00 either way. The
+	 * vendor firmware itself has no third or fourth value anywhere in
+	 * that table -- ISP_SNS_MIRROR-only and ISP_SNS_FLIP-only aren't a
+	 * gap in this port, this sensor's stock firmware doesn't support
+	 * single-axis orientation either, only the combined 180 degrees.
+	 * Confirmed correct on hardware (geometry and colour) with the
+	 * camera correctly mounted.
+	 *
+	 * Other bit patterns in this register are unexplored by the vendor
+	 * table and confirmed unsafe on the bench: 0x03 dropped the image
+	 * entirely until the sensor's full init sequence was replayed. Do
+	 * not add new values here without a vendor-table cross-reference. */
+	switch (sns_mirror_flip) {
+		case ISP_SNS_NORMAL:
+			(td_void)os02k10_write_register(vi_pipe, OS02K10_REG_FORMAT1, 0x02);
+			(td_void)os02k10_write_register(vi_pipe, OS02K10_REG_FORMAT2, 0x00);
+			break;
+		case ISP_SNS_MIRROR_FLIP:
+			(td_void)os02k10_write_register(vi_pipe, OS02K10_REG_FORMAT1, 0x0c);
+			(td_void)os02k10_write_register(vi_pipe, OS02K10_REG_FORMAT2, 0x00);
+			break;
+		default:
+			isp_err_trace("OS02K10: mirror/flip mode %d not supported by this sensor's "
+						  "firmware (only NORMAL and MIRROR_FLIP exist), ignoring\n",
+						  sns_mirror_flip);
+			break;
 	}
 }
 
