@@ -3005,7 +3005,15 @@ static int cv610_run(void *opaque)
 
 		/* Gated, the frame stays in VENC's output FIFO, so venc_fd
 		 * stays readable: selecting on it would return at once and
-		 * spin until the gate reopens.  Wait out the timeout alone. */
+		 * spin until the gate reopens.  Wait out the timeout alone.
+		 *
+		 * select(), never a query_status + usleep() poll (the stock
+		 * Ascent firmware's way): its kernel runs HZ=100 without
+		 * high-resolution timers, so each sleep lasts to the next 10 ms
+		 * tick and frames are picked up on a 100.000 Hz grid while the
+		 * OS02K10 runs at 100.126 Hz -- a 0-10 ms sawtooth.  On the
+		 * Ascent, capture -> encode done went from 16.4 ms median /
+		 * 20.7 ms p90 polled to 12.3 / 12.4 ms with select(). */
 		FD_ZERO(&readfds);
 		if (frame_gate_is_open(&ctx->frame_gate)) {
 			FD_SET(venc_fd, &readfds);
