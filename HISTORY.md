@@ -1,5 +1,50 @@
 # History
 
+## [0.98.0] - 2026-11-03
+
+CV610: early slice output on frame-SHM. The radio starts on a picture while
+the encoder is still on the rest of it.
+
+- **Rebased onto upstream 0.95.0**, whose `video0.lowLatency` (0.91.0 there) is
+  the same encoder switch for RTP. It replaces this fork's `video0.sliceOutput`
+  (gone, no alias: a config needs `lowLatency`), and it also accepts a
+  `frame-shm://` server. VPSS low delay stays at the Ascent board's 128 lines.
+- **No SVC-T with it** (upstream's rule): `rally`, `range` and `fpv` are
+  refused while `lowLatency` is on, because their trail_r -> n rewrite needs
+  the finished frame. `sliceOutput` let them run, with the enhance slices
+  sent unrewritten.
+- **Each slice goes onto the frame-SHM ring as an entry of its own.** New
+  ring flag `VENC_FRAME_FLAG_PARTIAL` (0x10): more of this access unit
+  follows. The last slice is published without it, and every slice of an
+  access unit carries the same pts and flags. VPS/SPS/PPS/SEI ride in the
+  first slice's entry. After an entry that did not fit, the rest of the
+  access unit is withheld. Needs `sliceCount` 2 or more; off by default.
+- **One access unit, one set of bookkeeping.** IDR detection, `gdr_pos`,
+  `frames_since_idr`, the sidecar message (with the whole picture's size),
+  frame/byte counters, the rate watch and the recorder run once per access
+  unit. On a `by_frame=n` board (the Ascent) more than one slice comes one
+  fetch each even without early output; those slices are now collected and
+  sent as one access unit. Before, `sliceCount` > 1 on the OS02K10
+  published every slice as an access unit of its own.
+- **`maxFramePct` is off with early output**: a slice already on the link
+  cannot be encoded again. A live write is rejected.
+- **Slice mode ring**: 16 slots of 256 KiB instead of 8 of 512 KiB, and the
+  frame gate's close threshold is multiplied by the slices per picture.
+- **Measured** before the rebase, on the Ascent Lite (OS02K10 1080p60) over
+  the AR8030 link to the VRX Pro (ar8030-transport-tx/rx `slice-stream`),
+  60-90 s per run; not yet re-measured on the rebased code:
+
+  | | 1 slice | 3 slices, early output |
+  |---|---|---|
+  | 16 Mbit/s fixed: capture -> ground, avg / max | 34.3 / 42-47 ms | 27.9 / 36-42 ms |
+  | link rate controller (~22 Mbit/s): capture -> ground, avg / max | 38.3 / 53.0 ms | 30.2 / 43.8 ms |
+  | ... ground vsync-lock target | 57.0 ms | 47.3 ms |
+
+  Capture -> first byte on the link 12.1 -> 5.8 ms. 2 and 4 slices gain about
+  as much as 3 (28.4 ms); 6 is worse (30.7 ms, stalls), as every slice costs
+  the transmitter one more `bb_socket_write()`, about 1 ms. 3 slices without
+  early output: 34.3 ms, no change.
+
 ## [0.97.1] - 2026-11-03
 
 CV610: two dropped frames fixed, one at every intra-refresh cycle start and one

@@ -773,10 +773,11 @@ static int vpss_setup(const Cv610PipelineRuntimeConfig *c)
 	ot_mpp_chn src;
 	ot_mpp_chn dst;
 	const Cv610Board *b = pipeline_board();
-	/* video0.low_latency's one slice height, else the stock Ascent's 128
-	 * lines when the board runs its early-end bundle, else whole frames. */
-	uint32_t low_delay = c->low_delay_lines ? c->low_delay_lines :
-		b->vi_vpss_early_end ? 128u : 0u;
+	/* The stock Ascent's 128 lines when the board runs its early-end
+	 * bundle -- also under video0.low_latency, which is what per-slice
+	 * output was measured with there (0.98.0) -- else video0.low_latency's
+	 * one slice height, else whole frames. */
+	uint32_t low_delay = b->vi_vpss_early_end ? 128u : c->low_delay_lines;
 
 	if (b->vi_vpss_early_end) {
 		ot_frame_interrupt_attr int_attr;

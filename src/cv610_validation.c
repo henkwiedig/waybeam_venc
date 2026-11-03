@@ -90,9 +90,12 @@ const char *cv610_validate_config(const VencConfig *cfg)
 		return "invalid outgoing.server URI";
 	if (uri.type == VENC_OUTPUT_URI_SHM)
 		return "CV610 phase one supports udp://, unix://, or frame-shm:// output";
+	/* frame-shm takes one ring entry per slice (VENC_FRAME_FLAG_PARTIAL). */
 	if (cfg->video0.low_latency &&
-		uri.type != VENC_OUTPUT_URI_UDP && uri.type != VENC_OUTPUT_URI_UNIX)
-		return "CV610 video0.low_latency requires a udp:// or unix:// server";
+		uri.type != VENC_OUTPUT_URI_UDP && uri.type != VENC_OUTPUT_URI_UNIX &&
+		uri.type != VENC_OUTPUT_URI_FRAME_SHM)
+		return "CV610 video0.low_latency requires a udp://, unix:// or "
+			"frame-shm:// server";
 	/* Port 0 shares the video destination, so it needs a socket transport;
 	 * the same rule as cv610_audio_derive_output(). */
 	if (cfg->audio.enabled && cfg->outgoing.audio_port == 0 &&

@@ -732,7 +732,8 @@ int main(void)
 	cfg.video0.gop_size = 2000.0;
 	failures += expect_valid("cv610_reject_gop", &cfg, 0);
 	cfg.video0.gop_size = 3.0;
-	/* video0.low_latency needs slices, a socket transport and no SVC-T. */
+	/* video0.low_latency needs slices, an RTP socket or the frame ring, and
+	 * no SVC-T. */
 	cfg.video0.low_latency = true;
 	failures += expect_valid("cv610_reject_lowlat_one_slice", &cfg, 0);
 	cfg.video0.slice_count = 6;
@@ -740,7 +741,7 @@ int main(void)
 	strcpy(cfg.outgoing.server, "udp://192.168.1.10:5600");
 	failures += expect_valid("cv610_accept_lowlat_udp", &cfg, 1);
 	strcpy(cfg.outgoing.server, "frame-shm://venc_frame_out");
-	failures += expect_valid("cv610_reject_lowlat_frame_shm", &cfg, 0);
+	failures += expect_valid("cv610_accept_lowlat_frame_shm", &cfg, 1);
 	strcpy(cfg.outgoing.server, "unix://venc_wfb");
 	cfg.video0.ref_base = 2;
 	failures += expect_valid("cv610_reject_lowlat_svct", &cfg, 0);

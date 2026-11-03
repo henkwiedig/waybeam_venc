@@ -57,6 +57,10 @@ static ot_venc_chn g_cv610_venc_chn;
 #define CV610_VENC_CHN g_cv610_venc_chn
 #define CV610_FRAME_RING_SLOTS 8
 #define CV610_FRAME_RING_BYTES (512u * 1024u)
+/* video0.low_latency on frame-shm: every slice is a ring entry, so more,
+ * smaller slots, the same 4 MiB. */
+#define CV610_SLICE_RING_SLOTS 16
+#define CV610_SLICE_RING_BYTES (256u * 1024u)
 /* Room for one access unit's VPS + SPS + PPS + SEI (~120 bytes measured). */
 #define CV610_AU_PREFIX_MAX 4096u
 
@@ -215,9 +219,22 @@ typedef struct {
 	/* video0.low_latency: one slice per get_stream, sent as it arrives;
 	 * au collects the access unit (NULL between frames). */
 	int early_output;
+	/* A by_frame=n board (Cv610Board.venc_by_slice) with more than one
+	 * slice and no low latency: the slices still come one get_stream each,
+	 * so au collects them and the frame is sent whole at its end. */
+	int au_assemble;
 	uint8_t *au;
 	size_t au_len;
 	uint64_t au_pts;  /* every slice of a frame carries the same pts */
+	/* ...and on frame-shm each slice is a ring entry of its own
+	 * (cv610_early_ring_publish): bytes of au already published or withheld,
+	 * the metadata every entry of the frame carries (valid from its first
+	 * entry until the drain loop takes it at frame end), and whether a slice
+	 * did not fit, which withholds the rest of the frame. */
+	size_t au_published;
+	VencFrameMeta au_meta;
+	int au_meta_set;
+	int au_ring_failed;
 	/* Capture -> frame end (us), accumulated per second on the encode loop
 	 * and published for /api/v1/transport/status. */
 	uint64_t fe_lat_sum_us;
@@ -766,6 +783,12 @@ static int cv610_apply_max_frame_pct(uint32_t pct)
 
 	if (!ctx)
 		return -1;
+	if (pct && ctx->early_output) {
+		fprintf(stderr, "WARNING: maxFramePct stays off with "
+			"video0.lowLatency: a slice already sent cannot be encoded "
+			"again\n");
+		return -1;
+	}
 	prev = __atomic_exchange_n(&ctx->max_frame_pct, pct, __ATOMIC_RELAXED);
 	if (cv610_write_max_frame(ctx, 1) != 0) {
 		__atomic_store_n(&ctx->max_frame_pct, prev, __ATOMIC_RELAXED);
@@ -2496,10 +2519,101 @@ static int cv610_tx_live(const Cv610RunnerContext *ctx)
 	return ctx->tx.output_enabled && ctx->tx.socket_handle >= 0;
 }
 
+/* The frame-SHM metadata of one access unit.  GDR bookkeeping tracks the
+ * ENCODER's intra-refresh phase, so it advances once per access unit
+ * regardless of whether the frame is transmitted.  Skipping it while
+ * outgoing.enabled=false desynced meta.gdr_pos from the real wavefront for
+ * every frame after a re-enable, until the next IDR happened to resync it --
+ * and the link consumer assigns slice importance from that position. */
+static void cv610_frame_meta(Cv610RunnerContext *ctx,
+	const ot_venc_stream *stream, int is_idr, int is_enhance,
+	VencFrameMeta *meta)
+{
+	memset(meta, 0, sizeof(*meta));
+	/* The ring's pts is a capture time on CLOCK_MONOTONIC, the same clock
+	 * as the sidecar's capture_us and as Star6E's ring: a consumer can then
+	 * compare it with its own clock (ar8030-transport maps it onto the
+	 * ground for per-frame latency).  The raw MPP pts sits seconds away
+	 * from that clock on this SoC, so convert it; fall back to the raw
+	 * value only if the MPP timebase could not be read. */
+	if (stream->pack_cnt) {
+		uint64_t cap_us = cv610_capture_us_from_pts(ctx,
+			(uint64_t)stream->pack[0].pts);
+		meta->pts = cap_us ? (uint32_t)cap_us
+			: (uint32_t)stream->pack[0].pts;
+	}
+	meta->codec = VENC_FRAME_CODEC_H265;
+	meta->flags = is_idr ? VENC_FRAME_FLAG_IDR : 0;
+	if (is_enhance)
+		meta->flags |= VENC_FRAME_FLAG_ENHANCE;
+	if (is_idr) {
+		ctx->gdr_counter = 0;
+	} else if (ctx->gdr_active && ctx->gdr_cycle_len > 0) {
+		meta->flags |= VENC_FRAME_FLAG_GDR;
+		meta->gdr_pos = ctx->gdr_counter;
+		meta->gdr_len = ctx->gdr_cycle_len;
+		ctx->gdr_counter++;
+		if (ctx->gdr_counter >= ctx->gdr_cycle_len)
+			ctx->gdr_counter = 0;
+	}
+}
+
+/* video0.low_latency on frame-shm: what the access unit gained since its last
+ * ring entry goes onto the ring now, flagged VENC_FRAME_FLAG_PARTIAL unless it
+ * ends the frame, so the link can send a picture while the encoder is still
+ * on the rest of it.
+ *
+ * - VPS/SPS/PPS/SEI wait for the slice behind them: by_frame=n hands them out
+ *   one NAL at a time, and every tiny entry costs ar8030-transport-tx a
+ *   bb_socket_write() of its own -- the cycle-start hitch
+ *   cv610_au_prefix_merge() fixes for whole frames.
+ * - Every entry of a frame carries the metadata built at its first, which
+ *   holds the first slice, so an IDR is seen as one.
+ * - After an entry that did not fit, the rest of the frame is withheld: the
+ *   consumer sees the next frame's pts and gives this one up, rather than
+ *   carrying a picture with a hole in it. */
+static void cv610_early_ring_publish(Cv610RunnerContext *ctx,
+	const ot_venc_stream *stream, int ends)
+{
+	const uint8_t *part = ctx->au + ctx->au_published;
+	const size_t len = ctx->au_len - ctx->au_published;
+	venc_frame_ring_fill_t fill;
+	VencFrameMeta meta;
+
+	if (!ends && cv610_frame_vcl_nal_count(part, len) == 0)
+		return;
+	if (!ctx->au_meta_set) {
+		cv610_frame_meta(ctx, stream,
+			cv610_frame_is_idr(ctx->au, ctx->au_len),
+			ctx->svct_active && stream->h265_info.ref_type ==
+				OT_VENC_ENHANCE_P_SLICE_NOT_FOR_REF,
+			&ctx->au_meta);
+		ctx->au_meta_set = 1;
+	}
+	ctx->au_published = ctx->au_len;
+	if (ctx->tx.output_enabled && !ctx->au_ring_failed) {
+		meta = ctx->au_meta;
+		if (!ends)
+			meta.flags |= VENC_FRAME_FLAG_PARTIAL;
+		if (venc_frame_ring_write(ctx->frame_ring, &meta, part,
+				(uint32_t)len) != 0) {
+			ctx->au_ring_failed = 1;
+			__atomic_add_fetch(&ctx->output_drops, 1,
+				__ATOMIC_RELAXED);
+		}
+	}
+	cv610_service_ring_low_water(ctx,
+		venc_frame_ring_get_fill(ctx->frame_ring, &fill) == 0
+			? &fill : NULL);
+}
+
 /* video0.low_latency: send this get_stream result (one slice) now and add it
  * to the access unit.  Returns 1 when it ended the frame -- *frame and
  * *frame_len then own the whole access unit -- else 0.  A slice whose copy
- * fails is skipped, as a whole frame is today. */
+ * fails is skipped, as a whole frame is today.
+ *
+ * Under ctx->au_assemble (no low latency) nothing is sent here: the slices
+ * are only collected, and the drain loop sends the frame whole. */
 static int cv610_early_slice(Cv610RunnerContext *ctx,
 	const ot_venc_stream *stream, uint8_t **frame, size_t *frame_len)
 {
@@ -2515,32 +2629,40 @@ static int cv610_early_slice(Cv610RunnerContext *ctx,
 		/* The previous frame's last slice never arrived (a failed
 		 * get_stream or copy): close and drop it, so it does not merge
 		 * into this frame under one RTP timestamp.  The receiver sees
-		 * an AU without a marker, ended by the timestamp change. */
-		if (cv610_tx_live(ctx))
+		 * an AU without a marker, ended by the timestamp change; a
+		 * frame-shm consumer an entry still flagged partial, ended by
+		 * the next pts. */
+		if (ctx->early_output && cv610_tx_live(ctx))
 			cv610_rtp_frame_end(ctx, ctx->au_pts);
-		fprintf(stderr, "[waybeam] CV610 low latency: frame pts=%llu "
+		fprintf(stderr, "[waybeam] CV610 slices: frame pts=%llu "
 			"lost its last slice, %zu bytes dropped\n",
 			(unsigned long long)ctx->au_pts, ctx->au_len);
 		free(ctx->au);
 		ctx->au = NULL;
 		ctx->au_len = 0;
+		ctx->au_meta_set = 0;
 	}
 	if (!ctx->au) {
 		ctx->au_pts = pts;
+		ctx->au_published = 0;
+		ctx->au_meta_set = 0;
+		ctx->au_ring_failed = 0;
 		cv610_frame_open(ctx);
-		if (cv610_tx_live(ctx))
+		if (ctx->early_output && cv610_tx_live(ctx))
 			cv610_rtp_frame_begin(ctx);
 	}
 	if (cv610_copy_stream(stream, &ctx->au, &ctx->au_len) != 0)
 		return 0;
 	if (ends)  /* stamped where whole-frame output stamps: before sending */
 		cv610_note_frame_end(ctx, pts);
-	if (cv610_tx_live(ctx))
+	if (ctx->early_output && cv610_tx_live(ctx))
 		cv610_rtp_send_nals(ctx, ctx->au + start, ctx->au_len - start,
 			ends);
+	if (ctx->early_output && ctx->frame_ring)
+		cv610_early_ring_publish(ctx, stream, ends);
 	if (!ends)
 		return 0;
-	if (cv610_tx_live(ctx))
+	if (ctx->early_output && cv610_tx_live(ctx))
 		cv610_rtp_frame_end(ctx, pts);
 	*frame = ctx->au;
 	*frame_len = ctx->au_len;
@@ -2869,6 +2991,11 @@ static int cv610_venc_start(Cv610RunnerContext *ctx)
 		cv610_sensor_board(ctx->pipeline.sensor)->venc_by_slice) ?
 		TD_FALSE : TD_TRUE;
 	ctx->early_output = enc.slice.early_output ? 1 : 0;
+	/* by_frame=n hands out the slices of a frame one get_stream each even
+	 * without early output: before 0.98.0 each went out as a frame of its
+	 * own (ring entry, RTP marker and timestamp step, gdr_pos step). */
+	ctx->au_assemble = !ctx->early_output && enc.slice.enabled &&
+		cv610_sensor_board(ctx->pipeline.sensor)->venc_by_slice;
 	attr.venc_attr.pic_width = ctx->pipeline.out_width;
 	attr.venc_attr.pic_height = ctx->pipeline.out_height;
 	attr.venc_attr.h265_attr.rcn_ref_share_buf_en = TD_TRUE;
@@ -3112,7 +3239,10 @@ static int cv610_output_start(Cv610RunnerContext *ctx)
 
 	if (ctx->output_uri.type == VENC_OUTPUT_URI_FRAME_SHM) {
 		ctx->frame_ring = venc_frame_ring_create(ctx->output_uri.endpoint,
-			CV610_FRAME_RING_SLOTS, CV610_FRAME_RING_BYTES);
+			ctx->early_output ? CV610_SLICE_RING_SLOTS
+				: CV610_FRAME_RING_SLOTS,
+			ctx->early_output ? CV610_SLICE_RING_BYTES
+				: CV610_FRAME_RING_BYTES);
 		return ctx->frame_ring ? 0 : -1;
 	}
 	if (ctx->output_uri.type == VENC_OUTPUT_URI_SHM) {
@@ -3231,6 +3361,16 @@ static int cv610_prepare(void *opaque)
 	ctx->pipeline.fps = mode->fps;
 	ctx->fps_divisor = 1;
 	ctx->max_frame_pct = cfg->video0.max_frame_pct;
+	/* Early slice output (video0.low_latency with more than one slice, as
+	 * cv610_encoder_config_derive() decides it): the slices of a picture
+	 * are on their way before the encoder knows the picture is too big, so
+	 * the super-frame re-encode cannot run. */
+	if (cfg->video0.low_latency && cfg->video0.slice_count > 1 &&
+	    ctx->max_frame_pct) {
+		printf("> maxFramePct %u%% off: video0.lowLatency\n",
+			(unsigned)ctx->max_frame_pct);
+		ctx->max_frame_pct = 0;
+	}
 	ctx->pipeline.data_rate_x2 = 0;
 	ctx->pipeline.bayer = sensor->bayer;
 	ctx->pipeline.mirror = cfg->image.mirror ? 1 : 0;
@@ -3294,11 +3434,23 @@ static int cv610_init(void *opaque)
 	 * necessarily still NULL there. */
 	{
 		venc_frame_ring_fill_t gfill = {0};
+		uint32_t close_slots = ctx->config.video0.frame_gate_close_slots;
 
 		if (ctx->frame_ring)
 			(void)venc_frame_ring_get_fill(ctx->frame_ring, &gfill);
+		/* Low latency puts one ring entry per slice, so the threshold --
+		 * set in frames -- counts slices: one frame of 3 slices is not a
+		 * standing backlog.  Capped at the ring. */
+		if (ctx->early_output && ctx->frame_ring &&
+		    ctx->delivered_slice_count > 1) {
+			close_slots = (close_slots ? close_slots
+				: FRAME_GATE_DEFAULT_CLOSE_SLOTS) *
+				ctx->delivered_slice_count;
+			if (gfill.slot_count && close_slots > gfill.slot_count)
+				close_slots = gfill.slot_count;
+		}
 		cv610_report_frame_gate_setup(frame_gate_setup(&ctx->frame_gate,
-			ctx->config.video0.frame_gate_close_slots,
+			close_slots,
 			ctx->config.video0.frame_gate_max_closed_ms,
 			gfill.slot_count), &ctx->frame_gate, gfill.slot_count);
 	}
@@ -3624,7 +3776,7 @@ static int cv610_run(void *opaque)
 			free(stream.pack);
 			continue;
 		}
-		if (ctx->early_output) {
+		if (ctx->early_output || ctx->au_assemble) {
 			have_frame = cv610_early_slice(ctx, &stream, &frame,
 				&frame_len) == 1;
 		} else if (cv610_copy_stream(&stream, &frame, &frame_len) == 0 &&
@@ -3676,6 +3828,7 @@ static int cv610_run(void *opaque)
 				}
 			}
 			VencFrameMeta frame_meta;
+			int ring_done = 0;
 
 			is_idr = cv610_frame_is_idr(frame, frame_len);
 			/* Outside the sidecar gate on purpose: a counter that only
@@ -3737,40 +3890,16 @@ static int cv610_run(void *opaque)
 				}
 			}
 
-			/* GDR bookkeeping tracks the ENCODER's intra-refresh
-			 * phase, so it advances every frame regardless of whether
-			 * the frame is transmitted.  Skipping it while
-			 * outgoing.enabled=false desynced meta.gdr_pos from the
-			 * real wavefront for every frame after a re-enable, until
-			 * the next IDR happened to resync it -- and the link
-			 * consumer assigns slice importance from that position. */
-			memset(&frame_meta, 0, sizeof(frame_meta));
-			/* The ring's pts is a capture time on CLOCK_MONOTONIC, the
-			 * same clock as the sidecar's capture_us and as Star6E's
-			 * ring: a consumer can then compare it with its own clock
-			 * (ar8030-transport maps it onto the ground for per-frame
-			 * latency).  The raw MPP pts sits seconds away from that
-			 * clock on this SoC, so convert it; fall back to the raw
-			 * value only if the MPP timebase could not be read. */
-			if (stream.pack_cnt) {
-				uint64_t cap_us = cv610_capture_us_from_pts(ctx,
-					(uint64_t)stream.pack[0].pts);
-				frame_meta.pts = cap_us ? (uint32_t)cap_us
-					: (uint32_t)stream.pack[0].pts;
-			}
-			frame_meta.codec = VENC_FRAME_CODEC_H265;
-			frame_meta.flags = is_idr ? VENC_FRAME_FLAG_IDR : 0;
-			if (is_enhance)
-				frame_meta.flags |= VENC_FRAME_FLAG_ENHANCE;
-			if (is_idr) {
-				ctx->gdr_counter = 0;
-			} else if (ctx->gdr_active && ctx->gdr_cycle_len > 0) {
-				frame_meta.flags |= VENC_FRAME_FLAG_GDR;
-				frame_meta.gdr_pos = ctx->gdr_counter;
-				frame_meta.gdr_len = ctx->gdr_cycle_len;
-				ctx->gdr_counter++;
-				if (ctx->gdr_counter >= ctx->gdr_cycle_len)
-					ctx->gdr_counter = 0;
+			/* Low latency on frame-shm put the frame on the ring slice
+			 * by slice, with the metadata built at its first entry;
+			 * otherwise it goes on as one entry here. */
+			if (ctx->au_meta_set) {
+				frame_meta = ctx->au_meta;
+				ctx->au_meta_set = 0;
+				ring_done = 1;
+			} else {
+				cv610_frame_meta(ctx, &stream, is_idr, is_enhance,
+					&frame_meta);
 			}
 
 			if (ctx->frame_ring) {
@@ -3779,8 +3908,9 @@ static int cv610_run(void *opaque)
 				 * measured even while nothing is written --
 				 * otherwise it freezes at its last value and a
 				 * consumer cannot tell a stale reading from a
-				 * live one. */
-				if (ctx->tx.output_enabled) {
+				 * live one.  Slice by slice it was measured at
+				 * every entry (cv610_early_ring_publish). */
+				if (ctx->tx.output_enabled && !ring_done) {
 					int write_ret = venc_frame_ring_write(
 						ctx->frame_ring, &frame_meta,
 						frame, (uint32_t)frame_len);
@@ -3791,7 +3921,8 @@ static int cv610_run(void *opaque)
 				if (venc_frame_ring_get_fill(ctx->frame_ring,
 					&sc_fill) == 0)
 					sc_fillp = &sc_fill;
-				cv610_service_ring_low_water(ctx, sc_fillp);
+				if (!ring_done)
+					cv610_service_ring_low_water(ctx, sc_fillp);
 			} else if (!ctx->early_output && cv610_tx_live(ctx)) {
 				/* cv610_output_write owns per-datagram drop accounting.
 				 * Low latency sent each slice as it arrived; this
@@ -4017,7 +4148,7 @@ static void cv610_teardown(void *opaque)
 	ctx->debug_osd = NULL;
 	cv610_venc_stop(ctx);
 	cv610_pipeline_stop();
-	free(ctx->au);  /* a low-latency frame still open at shutdown */
+	free(ctx->au);  /* a frame still being collected at shutdown */
 	ctx->au = NULL;
 }
 

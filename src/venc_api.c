@@ -548,8 +548,11 @@ static const FieldUi ui_low_latency = {
 	"Video", "Low latency (slices)", "toggle", 0, 0, 0, NULL,
 	"CV610: the encoder starts a frame once its first slice of rows is in "
 	"(VPSS low delay) and each slice is sent as soon as it is encoded. Frame "
-	"end moves from ~15.5 to ~9.4 ms at 720p100; no extra packets. Needs "
-	"sliceCount > 1 and a udp:// or unix:// output. Restart-only."
+	"end moves from ~15.5 to ~9.4 ms at 720p100; no extra packets. On "
+	"frame-shm:// each slice is a ring entry of its own, flagged partial "
+	"until the frame's last (the consumer has to handle that flag, as "
+	"ar8030-transport-tx does). Needs sliceCount > 1. Turns maxFramePct "
+	"off: a slice already sent cannot be encoded again. Restart-only."
 };
 
 /* UI descriptors for the snapshot subsystem.  The whole section was API-only
