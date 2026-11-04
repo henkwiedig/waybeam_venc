@@ -189,6 +189,7 @@ void venc_config_defaults(VencConfig *cfg)
 	 * defaults for both knobs. */
 	cfg->video0.frame_gate_close_slots = 0;
 	cfg->video0.frame_gate_max_closed_ms = 0;
+	cfg->video0.sub_frame_sync = false;
 
 	/* intra refresh (video0) — disabled by default; mode-driven */
 	safe_strcpy(cfg->video0.intra_refresh_mode,
@@ -695,6 +696,7 @@ static void load_video0(const cJSON *root, VencConfigVideo *v)
 		v->frame_gate_max_closed_ms = (uint32_t)json_get_int(obj,
 			"frameGateMaxClosedMs", (int)v->frame_gate_max_closed_ms);
 	}
+	v->sub_frame_sync = json_get_bool(obj, "subFrameSync", v->sub_frame_sync);
 
 	/* Resilience preset is the sole driver of intra-refresh + SVC-T
 	 * (refPred).  For named presets it also overrides gop_size; only
@@ -1471,6 +1473,7 @@ static void render_video0(PrettyBuf *p, const VencConfig *cfg, int is_last)
 		cfg->video0.frame_gate_close_slots, 0);
 	pp_field_uint(p,   2, "frameGateMaxClosedMs",
 		cfg->video0.frame_gate_max_closed_ms, 0);
+	pp_field_bool(p,   2, "subFrameSync",   cfg->video0.sub_frame_sync,  0);
 	pp_field_string(p, 2, "resilience",        cfg->video0.resilience,          0);
 	pp_field_uint(p,   2, "intraRefreshQp", cfg->video0.intra_refresh_qp, 0);
 	pp_field_double(p, 2, "zoomX",             cfg->video0.zoom_x,              0);
@@ -1737,6 +1740,7 @@ static cJSON *config_to_cjson(const VencConfig *cfg)
 			cfg->video0.frame_gate_close_slots);
 		cJSON_AddNumberToObject(vid, "frameGateMaxClosedMs",
 			cfg->video0.frame_gate_max_closed_ms);
+		cJSON_AddBoolToObject(vid, "subFrameSync", cfg->video0.sub_frame_sync);
 		cJSON_AddStringToObject(vid, "resilience", cfg->video0.resilience);
 		cJSON_AddNumberToObject(vid, "intraRefreshQp",
 			cfg->video0.intra_refresh_qp);

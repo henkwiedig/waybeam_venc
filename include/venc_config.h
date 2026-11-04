@@ -211,6 +211,10 @@ typedef struct {
 	 * suppressed.  Both knobs take 0 for the frame_gate.h default. */
 	uint32_t frame_gate_close_slots; /* 0 = FRAME_GATE_DEFAULT_CLOSE_SLOTS */
 	uint32_t frame_gate_max_closed_ms; /* 0 = default; the safety escape */
+	bool sub_frame_sync;       /* AR9311: the encoder takes each camera
+	                            * frame while it is still being written,
+	                            * 64 lines at a time (CVISP depth 1 + wave5
+	                            * sub-frame sync). */
 	/* Derived from `resilience` preset only.  Not part of the JSON
 	 * schema or HTTP API — written exclusively by
 	 * apply_resilience_preset() at load time.  Do not parse from JSON,

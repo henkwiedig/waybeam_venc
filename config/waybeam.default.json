@@ -44,6 +44,7 @@
     "lowLatency": false,
     "frameGateCloseSlots": 0,
     "frameGateMaxClosedMs": 0,
+    "subFrameSync": false,
     "resilience": "off",
     "intraRefreshQp": 0,
     "zoomX": 0.5,
