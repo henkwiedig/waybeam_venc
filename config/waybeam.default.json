@@ -45,6 +45,7 @@
     "frameGateCloseSlots": 0,
     "frameGateMaxClosedMs": 0,
     "subFrameSync": false,
+    "strips": 0,
     "resilience": "off",
     "intraRefreshQp": 0,
     "zoomX": 0.5,
