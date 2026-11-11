@@ -125,7 +125,7 @@ CV610_SRC := src/main.c src/backend_cv610.c src/cv610_runtime.c \
 	src/device_id.c src/venc_respawn.c
 AR9311_SRC := src/main.c src/backend_ar9311.c src/ar9311_runtime.c \
 	src/ar9311_capture.c src/ar9311_encoder.c src/ar9311_merge.c src/ar9311_validation.c \
-	src/ar9311_v4l2.c src/ar9311_ae.c src/ar9311_picture.c src/ar9311_iq.c \
+	src/ar9311_v4l2.c src/ar9311_ae.c src/ar9311_awb.c src/ar9311_picture.c src/ar9311_iq.c \
 	src/backend.c \
 	src/venc_config.c src/venc_httpd.c src/venc_api.c src/venc_webui.c \
 	src/venc_jpeg.c src/venc_rec_writer.c $(RECORDER_SRC) \
@@ -517,6 +517,7 @@ TEST_RUNNER  := tests/test_runner
 CV610_VALIDATION_TEST := tests/test_cv610_validation
 AR9311_VALIDATION_TEST := tests/test_ar9311_validation
 AR9311_AE_TEST := tests/test_ar9311_ae
+AR9311_AWB_TEST := tests/test_ar9311_awb
 AR9311_IQ_TEST := tests/test_ar9311_iq
 AR9311_MERGE_TEST := tests/test_ar9311_merge
 TEST_SRCS    := tests/test_runner.c tests/test_venc_config.c \
@@ -606,17 +607,23 @@ $(AR9311_AE_TEST): tests/test_ar9311_ae.c src/ar9311_ae.c include/ar9311_ae.h
 	$(HOST_CC) $(HOST_CFLAGS) -Werror tests/test_ar9311_ae.c src/ar9311_ae.c \
 		-lpthread -lm -o $@
 
+$(AR9311_AWB_TEST): tests/test_ar9311_awb.c src/ar9311_awb.c src/ar9311_ae.c \
+		include/ar9311_awb.h include/ar9311_ae.h
+	$(HOST_CC) $(HOST_CFLAGS) -Werror tests/test_ar9311_awb.c src/ar9311_awb.c \
+		src/ar9311_ae.c -lpthread -lm -o $@
+
 $(AR9311_IQ_TEST): tests/test_ar9311_iq.c src/ar9311_iq.c src/ar9311_ae.c \
 		include/ar9311_iq.h include/ar9311_ae.h lib/cJSON.c
 	$(HOST_CC) $(HOST_CFLAGS) -Werror tests/test_ar9311_iq.c src/ar9311_iq.c \
 		src/ar9311_ae.c lib/cJSON.c -lpthread -lm -o $@
 
 test: $(TEST_RUNNER) $(CV610_VALIDATION_TEST) $(AR9311_VALIDATION_TEST) \
-		$(AR9311_AE_TEST) $(AR9311_IQ_TEST) $(AR9311_MERGE_TEST)
+		$(AR9311_AE_TEST) $(AR9311_AWB_TEST) $(AR9311_IQ_TEST) $(AR9311_MERGE_TEST)
 	./$(TEST_RUNNER)
 	./$(CV610_VALIDATION_TEST)
 	./$(AR9311_VALIDATION_TEST)
 	./$(AR9311_AE_TEST)
+	./$(AR9311_AWB_TEST)
 	./$(AR9311_IQ_TEST)
 	./$(AR9311_MERGE_TEST)
 
@@ -631,12 +638,13 @@ TEST_RUNNER_ASAN   := tests/test_runner.asan
 TEST_RUNNER_TSAN   := tests/test_runner.tsan
 
 test-werror: $(CV610_VALIDATION_TEST) $(AR9311_VALIDATION_TEST) \
-		$(AR9311_AE_TEST) $(AR9311_IQ_TEST) $(AR9311_MERGE_TEST)
+		$(AR9311_AE_TEST) $(AR9311_AWB_TEST) $(AR9311_IQ_TEST) $(AR9311_MERGE_TEST)
 	$(HOST_CC) $(HOST_CFLAGS) -Werror $(TEST_SRCS) $(TEST_LIB_SRCS) -lpthread -ldl -lm -o $(TEST_RUNNER_WERROR)
 	./$(TEST_RUNNER_WERROR)
 	./$(CV610_VALIDATION_TEST)
 	./$(AR9311_VALIDATION_TEST)
 	./$(AR9311_AE_TEST)
+	./$(AR9311_AWB_TEST)
 	./$(AR9311_IQ_TEST)
 	./$(AR9311_MERGE_TEST)
 
@@ -899,7 +907,7 @@ clean:
 	rm -f $(TEST_RUNNER_WERROR) $(TEST_RUNNER_ASAN) $(TEST_RUNNER_TSAN)
 	rm -f $(CV610_VALIDATION_TEST)
 	rm -f $(AR9311_VALIDATION_TEST)
-	rm -f $(AR9311_AE_TEST) $(AR9311_IQ_TEST) $(AR9311_MERGE_TEST)
+	rm -f $(AR9311_AE_TEST) $(AR9311_AWB_TEST) $(AR9311_IQ_TEST) $(AR9311_MERGE_TEST)
 	rm -f $(QR_TEST_RUNNER)
 	rm -f $(QR_HOST_DECODE)
 	rm -f .build_soc
