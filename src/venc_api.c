@@ -415,6 +415,27 @@ typedef struct {
 	  offsetof(VencConfig, section.member), \
 	  sizeof(((VencConfig*)0)->section.member), (uiptr) }
 
+static void add_resilience_options(cJSON *arr);
+/* Under the static Video row on the dashboard; clients take the list. */
+static const FieldUi ui_resilience = {
+	"Video", "Resilience", "select", 0, 0, 0, NULL,
+	"Error-resilience preset (intra refresh, SVC-T, GOP).  Lists the "
+	"presets this backend runs.  AR9311 has no SVC-T (no rally, range, "
+	"fpv) and no periodic IDR under intra refresh, so sprint, patrol and "
+	"sweep would run as racing, endurance and racing.  Restart-only."
+};
+
+/* "select" options that depend on the backend, in place of a FieldUi's
+ * static `options`.  A table beside FieldUi, not a member of it, so the
+ * positional FieldUi initializers stay complete
+ * (-Wmissing-field-initializers). */
+static const struct {
+	const FieldUi *ui;
+	void (*add)(cJSON *arr);
+} g_ui_backend_options[] = {
+	{ &ui_resilience, add_resilience_options },
+};
+
 /* UI descriptors for the Stabilization section.  These carry data-driven UI
  * metadata so the dashboard renders the whole group from /api/v1/capabilities
  * with no static SECTIONS rows — adding/retuning a stab knob needs no
@@ -763,7 +784,7 @@ static const FieldDesc g_fields[] = {
 	FIELD_UI(video0, sub_frame_sync, FT_BOOL, MUT_RESTART, &ui_sub_frame_sync),
 	FIELD_UI(video0, strips,       FT_UINT,   MUT_RESTART, &ui_strips),
 	FIELD_UI(video0, strip_overlap, FT_UINT,  MUT_RESTART, &ui_strip_overlap),
-	FIELD(video0, resilience,           FT_STRING, MUT_RESTART),
+	FIELD_UI(video0, resilience,        FT_STRING, MUT_RESTART, &ui_resilience),
 	FIELD_UI(video0, intra_refresh_qp, FT_UINT8, MUT_RESTART, &ui_intra_refresh_qp),
 	/* zoom_x/y stay live for smooth panning via MI_VPE_SetPortCrop; the zoom
 	 * magnitude is part of the framing preset (derived zoom_pct), not a
@@ -1879,6 +1900,44 @@ static const char *validate_backend_config(const char *backend_name,
 	return NULL;
 }
 
+/* The backend's verdict on `cfg` as the next start loads it.  The loader
+ * expands video0.resilience into the intra-refresh / SVC-T fields; a staged
+ * cfg still carries the previous preset's expansion beside a new name, and
+ * AR9311 rejects by those fields.  Judged as staged, video0.resilience=fpv
+ * passed on AR9311, was saved, and the respawn refused its own config. */
+static const char *validate_backend_as_loaded(const VencConfig *cfg)
+{
+	VencConfig probe = *cfg;
+
+	(void)venc_config_apply_resilience_preset(probe.video0.resilience,
+		&probe.video0);
+	return validate_backend_config(g_backend, &probe);
+}
+
+/* video0.resilience options: the named presets this backend runs, judged as
+ * SET judges them, so a client that offers only these can't be refused.
+ * AR9311 also leaves out the ones that run as another preset there. */
+static void add_resilience_options(cJSON *arr)
+{
+	VencConfig cfg;
+	const char *name;
+
+	pthread_mutex_lock(&g_cfg_mutex);
+	cfg = *g_cfg;
+	pthread_mutex_unlock(&g_cfg_mutex);
+	for (size_t i = 0; (name = venc_config_resilience_preset_name(i)); i++) {
+		snprintf(cfg.video0.resilience, sizeof(cfg.video0.resilience),
+			"%s", name);
+		if (validate_backend_as_loaded(&cfg))
+			continue;
+#if HAVE_BACKEND_AR9311
+		if (!ar9311_resilience_offered(name))
+			continue;
+#endif
+		cJSON_AddItemToArray(arr, cJSON_CreateString(name));
+	}
+}
+
 /* ── Query string helpers ────────────────────────────────────────────── */
 
 static int hex_nibble(unsigned char c)
@@ -2866,7 +2925,7 @@ static int stage_params_into_cfg(VencConfig *cfg, const SetQueryParam *params,
 		const char *err = validate_fec_cfg(cfg);
 
 		if (!err)
-			err = validate_backend_config(g_backend, cfg);
+			err = validate_backend_as_loaded(cfg);
 		if (err) {
 			*status_code = 409;
 			return make_error_json("validation_failed", err,
@@ -3602,6 +3661,13 @@ static int handle_capabilities(int fd, const HttpRequest *req, void *ctx)
 				cJSON *arr = cJSON_AddArrayToObject(ui, "options");
 				for (const char *const *o = u->options; *o; o++)
 					cJSON_AddItemToArray(arr, cJSON_CreateString(*o));
+			} else {
+				for (size_t k = 0; k < sizeof(g_ui_backend_options) /
+				     sizeof(g_ui_backend_options[0]); k++)
+					if (g_ui_backend_options[k].ui == u)
+						g_ui_backend_options[k].add(
+							cJSON_AddArrayToObject(ui,
+								"options"));
 			}
 		}
 	}

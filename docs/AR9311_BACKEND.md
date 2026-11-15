@@ -73,7 +73,7 @@ Instead every P-frame intra-codes a band of CTU rows, and the band walks down
 the picture (wave5 cyclic intra refresh, `intra_refresh_mode` CTU rows).
 
 - **Presets:** `off`, `rescue`, `quality`, `sprint`, `racing`, `endurance`,
-  `patrol`. The shared `intra_refresh_compute()` gives the rows per frame
+  `patrol` (and `sweep`, which runs as `racing` here). The shared `intra_refresh_compute()` gives the rows per frame
   in 32-line rows (the CV610 and SigmaStar CTU); wave5 codes 64x64 CTUs, so
   the backend halves them, rounding up, and picks a period for the 17
   64-line rows of 1080p (`ar9311_encoder_refresh_plan()`). The driver
