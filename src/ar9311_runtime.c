@@ -962,7 +962,15 @@ static int ar9311_prepare(void *opaque)
  * shared intra_refresh_compute() gives the rows per picture for the mode's
  * heal window, in 32-line rows; wave5 refreshes 64-line rows and takes a
  * period instead (ar9311_encoder_refresh_plan()).  No stripe QP: wave5 has
- * no such control, so intraRefreshQp is not read. */
+ * no such control, so intraRefreshQp is not read.
+ *
+ * video0.refreshStyle rows / scattered run the refresh map instead, over
+ * the mode's heal window in pictures: 9 for racing, 30 for endurance.  The
+ * strip encoders share the period, which then means the same in each
+ * strip, so both are renewed in step.  Classic plans on the whole
+ * picture's 17 rows: the 10- and 9-row strips get cycles of 10 and 9, and
+ * endurance's period 17 coded the top strip all-intra about every 10
+ * pictures (P1 bench). */
 static void ar9311_plan_refresh(Ar9311RunnerContext *ctx,
 	Ar9311EncoderParams *params)
 {
@@ -970,6 +978,7 @@ static void ar9311_plan_refresh(Ar9311RunnerContext *ctx,
 	Ar9311RefreshPlan plan;
 	IntraRefreshDerived d;
 	IntraRefreshMode mode;
+	int style = venc_config_refresh_style(ctx->config.video0.refresh_style);
 
 	memset(&plan, 0, sizeof(plan));
 	mode = intra_refresh_parse_mode(ctx->config.video0.intra_refresh_mode);
@@ -977,11 +986,26 @@ static void ar9311_plan_refresh(Ar9311RunnerContext *ctx,
 		ctx->config.video0.intra_refresh_lines, 0,
 		ctx->config.video0.gop_size, &d);
 	if (mode != INTRA_MODE_OFF && d.lines > 0 && d.total_rows > 0) {
-		ar9311_encoder_refresh_plan(AR9311_HEIGHT, d.lines, &plan);
+		if (style != AR9311_ENCODER_REFRESH_CLASSIC &&
+		    !ar9311_encoder_has_refresh_map()) {
+			fprintf(stderr, "WARN: [ar9311] this kernel's wave5 has "
+				"no refresh map (builder patch 0013-media-wave5-"
+				"map-driven-intra-refresh): video0.refreshStyle %s "
+				"runs as classic\n",
+				ctx->config.video0.refresh_style);
+			style = AR9311_ENCODER_REFRESH_CLASSIC;
+		}
+		if (style == AR9311_ENCODER_REFRESH_CLASSIC)
+			ar9311_encoder_refresh_plan(AR9311_HEIGHT, d.lines,
+				&plan);
+		else
+			ar9311_encoder_refresh_map_plan(AR9311_HEIGHT,
+				d.target_ms, AR9311_FPS, &plan);
 		ctx->gdr_active = 1;
 		ctx->gdr_cycle_len = (uint8_t)plan.cycle;
 	}
 	params->refresh_period = plan.period;
+	params->refresh_style = plan.period ? (uint32_t)style : 0;
 
 	memset(&st, 0, sizeof(st));
 	snprintf(st.mode_name, sizeof(st.mode_name), "%s",

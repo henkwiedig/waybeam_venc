@@ -241,6 +241,10 @@ typedef struct {
 	uint32_t strip_balance;    /* AR9311 strips: % of the strips' QP gap
 	                            * the bitrate shares close; 0 = shared by
 	                            * lines, 0..VENC_STRIP_BALANCE_MAX. */
+	char refresh_style[12];    /* AR9311 intra refresh: "classic" (the
+	                            * firmware's row band), "rows" or
+	                            * "scattered" (the builder's wave5 refresh
+	                            * map), see venc_config_refresh_style(). */
 	/* Derived from `resilience` preset only.  Not part of the JSON
 	 * schema or HTTP API — written exclusively by
 	 * apply_resilience_preset() at load time.  Do not parse from JSON,
@@ -561,6 +565,10 @@ int venc_config_apply_resilience_preset(const char *name, VencConfigVideo *v);
 /* The named resilience presets in table order, NULL past the last one.  The
  * parameterised "ltr" / "ltr:<N>" forms are not in the table. */
 const char *venc_config_resilience_preset_name(size_t index);
+
+/* video0.refresh_style by name: 0 "classic", 1 "rows", 2 "scattered" (the
+ * values of the builder wave5 refresh style control), -1 for anything else. */
+int venc_config_refresh_style(const char *name);
 
 /* Expand a framing preset name ("off" | "low"|"medium"|"high" stab presets |
  * "zoom-1.25x"|"zoom-1.50x"|"zoom-1.75x"|"zoom-2x" zoom presets) into the

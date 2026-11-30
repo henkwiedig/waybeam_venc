@@ -18,6 +18,7 @@
     "stripOverlap": 1,
     "stripBalance": 100,
     "resilience": "racing",
+    "refreshStyle": "classic",
     "framing": "off"
   },
   "outgoing": {

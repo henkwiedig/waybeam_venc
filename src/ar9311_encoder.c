@@ -28,14 +28,17 @@
  * recover resets the codec block and re-downloads its firmware. */
 #define AR9311_WAVE5_STATE "/sys/kernel/debug/wave5/state"
 #define AR9311_WAVE5_RECOVER "/sys/kernel/debug/wave5/recover"
-/* The sub-frame sync controls of the builder's wave5 kernel patch.  waybeam
- * builds against kernel headers that predate them. */
+/* The sub-frame sync and refresh map controls of the builder's wave5 kernel
+ * patches.  waybeam builds against kernel headers that predate them. */
 #ifndef V4L2_CID_USER_WAVE5_BASE
 #define V4L2_CID_USER_WAVE5_BASE (V4L2_CID_USER_BASE + 0x1300)
 #endif
 #ifndef V4L2_CID_WAVE5_SFS_START_US
 #define V4L2_CID_WAVE5_SFS_START_US (V4L2_CID_USER_WAVE5_BASE + 0)
 #define V4L2_CID_WAVE5_SFS_ROW_US (V4L2_CID_USER_WAVE5_BASE + 1)
+#endif
+#ifndef V4L2_CID_WAVE5_REFRESH_STYLE
+#define V4L2_CID_WAVE5_REFRESH_STYLE (V4L2_CID_USER_WAVE5_BASE + 2)
 #endif
 
 static int set_ctrl(int fd, uint32_t id, int32_t value, const char *name)
@@ -144,6 +147,11 @@ static int set_rate_control(int fd, const Ar9311EncoderParams *params)
 	 * every picture, the opening IDR the only one.  A keyframe is ~13x a
 	 * P-frame at 1080p and stalls the radio link for tens of ms; the band
 	 * spreads that cost evenly. */
+	if (params->refresh_period &&
+	    params->refresh_style != AR9311_ENCODER_REFRESH_CLASSIC &&
+	    set_ctrl(fd, V4L2_CID_WAVE5_REFRESH_STYLE,
+		(int32_t)params->refresh_style, "refresh_style") != 0)
+		return -1;
 	if (params->refresh_period &&
 	    (set_ctrl(fd, V4L2_CID_MPEG_VIDEO_INTRA_REFRESH_PERIOD_TYPE,
 		V4L2_CID_MPEG_VIDEO_INTRA_REFRESH_PERIOD_TYPE_CYCLIC,
@@ -320,7 +328,7 @@ static void reset_vpu(void)
 	printf("> [ar9311] VPU reset (block reset + firmware reload)\n");
 }
 
-int ar9311_encoder_has_sfs(void)
+static int has_ctrl(uint32_t id)
 {
 	struct v4l2_queryctrl q;
 	int fd, ok;
@@ -329,10 +337,20 @@ int ar9311_encoder_has_sfs(void)
 	if (fd < 0)
 		return 0;
 	memset(&q, 0, sizeof(q));
-	q.id = V4L2_CID_WAVE5_SFS_ROW_US;
+	q.id = id;
 	ok = ioctl(fd, VIDIOC_QUERYCTRL, &q) == 0;
 	close(fd);
 	return ok;
+}
+
+int ar9311_encoder_has_sfs(void)
+{
+	return has_ctrl(V4L2_CID_WAVE5_SFS_ROW_US);
+}
+
+int ar9311_encoder_has_refresh_map(void)
+{
+	return has_ctrl(V4L2_CID_WAVE5_REFRESH_STYLE);
 }
 
 /* Set before STREAMON: the driver latches the schedule when the stream
@@ -368,7 +386,14 @@ int ar9311_encoder_open(Ar9311Encoder *enc, const Ar9311Geometry *src,
 		return -1;
 	if (map_stream_buffers(enc) != 0)
 		return -1;
-	if (params->refresh_period)
+	if (params->refresh_period &&
+	    params->refresh_style != AR9311_ENCODER_REFRESH_CLASSIC)
+		printf("> [ar9311] encoder H.265 %ux%u@%u, %u kbps CBR, intra "
+			"refresh map (style %u) over %u pictures, no periodic "
+			"IDR\n", src->width, src->height, params->fps,
+			params->bitrate_kbps, params->refresh_style,
+			params->refresh_period);
+	else if (params->refresh_period)
 		printf("> [ar9311] encoder H.265 %ux%u@%u, %u kbps CBR, intra "
 			"refresh period %u, no periodic IDR\n", src->width,
 			src->height, params->fps, params->bitrate_kbps,
