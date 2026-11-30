@@ -1,5 +1,41 @@
 # History
 
+## [0.102.0] - 2026-11-30
+
+AR9311: **`video0.refreshStyle`, how the intra refresh is coded**:
+`classic` (default, as before), `rows`, `scattered`.
+`contract_version` moves to **0.45.0** (additive).
+
+- **Why.**  The "waves" pilots see sweeping down a P1 picture are the
+  firmware's band of intra rows: coded at the picture's QP, a refreshed
+  block has ~10 % less fine detail than the inter-coded picture around it
+  (bench, flight footage at 12 Mbit/s).  Its intra prediction also reaches
+  into rows not yet refreshed, so after a loss the top strip took 45-56
+  frames to come clean (live, 60 fps) against a 9-frame period.  And with
+  strips, `endurance` (period 17, more rows than a strip has) coded the top
+  strip all-intra about every 10 frames.
+- **`rows` / `scattered`** drive the refresh through the wave5 custom map
+  of builder kernel patch 0013 (`V4L2_CID_WAVE5_REFRESH_STYLE`): each
+  picture forces its share of CTUs to intra, 6 QP finer than the rest,
+  which is 1 QP coarser, with constrained intra prediction.  The refresh
+  period becomes the preset's heal window in pictures
+  (`ar9311_encoder_refresh_map_plan()`): `racing` 9, `endurance` 30, the
+  same in both strips, which now renew in step.  `scattered` spreads the
+  CTUs over the picture and is for tests.
+- **Bench** (P1, flight footage, two strips, 12 Mbit/s): refreshed blocks
+  -2.5 % detail with `rows`, -1.9 % with `scattered`, against -10.5 %;
+  a late decoder clean after 15-19 / 24-47 frames, against 69 in the top
+  strip; `endurance` detail 1.03 against 0.59.  Live: `rows` clean after
+  9 frames in both strips.
+- **Bitrate.**  The QP map stops the firmware's CU-level rate control, and
+  only the offset on all the other CTUs moves the bitrate.  Bench targets
+  of 1 / 4 / 12 / 22 Mbit/s: `rows` with `racing` 1.09 / 4.22 / 12.41 /
+  22.52, with `endurance` 0.90 / 3.57 / 10.70 / 18.90 (`classic` 1.04-1.07
+  / 4.06-4.07 / 12.04-12.06 / 21.92-22.04).  `endurance` with `rows` still
+  keeps more fine detail than `classic` `racing` at the same target.
+- On a kernel without patch 0013 `rows` and `scattered` log a warning and
+  run as `classic`.  Restart-only; a developer row on the goggles.
+
 ## [0.101.1] - 2026-11-27
 
 AR9311: **the strips are balanced by quality by default**

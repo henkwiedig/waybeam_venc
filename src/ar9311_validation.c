@@ -54,6 +54,9 @@ static const char *validate_video(const VencConfig *cfg)
 		return "AR9311 video0.strip_overlap must be 0..2";
 	if (v->strip_balance > VENC_STRIP_BALANCE_MAX)
 		return "AR9311 video0.strip_balance must be 0..100";
+	if (venc_config_refresh_style(v->refresh_style) < 0)
+		return "AR9311 video0.refresh_style must be classic, rows or "
+			"scattered";
 	return NULL;
 }
 

@@ -185,6 +185,8 @@ void venc_config_defaults(VencConfig *cfg)
 	cfg->video0.strips = 0;
 	cfg->video0.strip_overlap = 1;
 	cfg->video0.strip_balance = 100;
+	safe_strcpy(cfg->video0.refresh_style,
+		sizeof(cfg->video0.refresh_style), "classic");
 
 	/* intra refresh (video0) — disabled by default; mode-driven */
 	safe_strcpy(cfg->video0.intra_refresh_mode,
@@ -495,6 +497,17 @@ const char *venc_config_resilience_preset_name(size_t index)
 	return g_resilience_presets[index].name;
 }
 
+int venc_config_refresh_style(const char *name)
+{
+	static const char *const styles[] = { "classic", "rows", "scattered" };
+	int i;
+
+	for (i = 0; name && i < (int)(sizeof(styles) / sizeof(styles[0])); i++)
+		if (strcmp(name, styles[i]) == 0)
+			return i;
+	return -1;
+}
+
 /* Returns 0 on success ("off" or recognised preset), or -1 if `name`
  * is unrecognised (caller should warn and fall back to "off"). */
 int venc_config_apply_resilience_preset(const char *name, VencConfigVideo *v)
@@ -696,6 +709,15 @@ static void load_video0(const cJSON *root, VencConfigVideo *v)
 		st = json_get_int(obj, "stripBalance", (int)v->strip_balance);
 		if (st >= 0 && st <= VENC_STRIP_BALANCE_MAX)
 			v->strip_balance = (uint32_t)st;
+	}
+	{
+		const char *rs = json_get_string(obj, "refreshStyle", NULL);
+
+		if (rs && venc_config_refresh_style(rs) >= 0)
+			safe_strcpy(v->refresh_style, sizeof(v->refresh_style), rs);
+		else if (rs)
+			fprintf(stderr, "[config] WARNING: unknown video0.refreshStyle "
+				"'%s', keeping %s\n", rs, v->refresh_style);
 	}
 
 	/* Resilience preset is the sole driver of intra-refresh + SVC-T
@@ -1473,6 +1495,7 @@ static void render_video0(PrettyBuf *p, const VencConfig *cfg, int is_last)
 	pp_field_uint(p,   2, "stripOverlap",   cfg->video0.strip_overlap,   0);
 	pp_field_uint(p,   2, "stripBalance",   cfg->video0.strip_balance,   0);
 	pp_field_string(p, 2, "resilience",        cfg->video0.resilience,          0);
+	pp_field_string(p, 2, "refreshStyle",      cfg->video0.refresh_style,       0);
 	pp_field_uint(p,   2, "intraRefreshQp", cfg->video0.intra_refresh_qp, 0);
 	pp_field_double(p, 2, "zoomX",             cfg->video0.zoom_x,              0);
 	pp_field_double(p, 2, "zoomY",             cfg->video0.zoom_y,              0);
@@ -1740,6 +1763,8 @@ static cJSON *config_to_cjson(const VencConfig *cfg)
 		cJSON_AddNumberToObject(vid, "stripBalance",
 			cfg->video0.strip_balance);
 		cJSON_AddStringToObject(vid, "resilience", cfg->video0.resilience);
+		cJSON_AddStringToObject(vid, "refreshStyle",
+			cfg->video0.refresh_style);
 		cJSON_AddNumberToObject(vid, "intraRefreshQp",
 			cfg->video0.intra_refresh_qp);
 		cJSON_AddNumberToObject(vid, "zoomX",   cfg->video0.zoom_x);

@@ -563,6 +563,21 @@ static const FieldUi ui_strip_overlap = {
 	"~1.5 ms more latency. 2 would also cover moves of more than 64 lines "
 	"a frame (not measured). Restart-only."
 };
+static const char *const refresh_style_opts[] = {
+	"classic", "rows", "scattered", NULL
+};
+static const FieldUi ui_refresh_style = {
+	"Video", "Refresh style", "select", 0, 0, 0, refresh_style_opts,
+	"AR9311, how the resilience preset's intra refresh renews the picture. "
+	"classic: the firmware's band of intra rows (softer than the picture "
+	"around it, the visible wave). rows: the same sweep through the builder "
+	"wave5 refresh map, coded finer, with constrained intra so a decoder "
+	"that joined late is clean after one pass; endurance refreshes over "
+	"30 pictures instead of coding the top strip all-intra every 10. "
+	"scattered: CTUs spread over the picture, for tests. Needs builder "
+	"patch 0013-media-wave5-map-driven-intra-refresh, else classic. "
+	"Restart-only."
+};
 static const FieldUi ui_strip_balance = {
 	"Video", "Strip balance", "number", 0, VENC_STRIP_BALANCE_MAX, 10, NULL,
 	"AR9311 strips, % of the quality gap between the strips the bitrate "
@@ -742,6 +757,7 @@ static const FieldDesc g_fields[] = {
 	FIELD_UI(video0, strip_overlap, FT_UINT,  MUT_RESTART, &ui_strip_overlap),
 	FIELD_UI(video0, strip_balance, FT_UINT,  MUT_RESTART, &ui_strip_balance),
 	FIELD_UI(video0, resilience,        FT_STRING, MUT_RESTART, &ui_resilience),
+	FIELD_UI(video0, refresh_style,     FT_STRING, MUT_RESTART, &ui_refresh_style),
 	FIELD_UI(video0, intra_refresh_qp, FT_UINT8, MUT_RESTART, &ui_intra_refresh_qp),
 	/* zoom_x/y stay live for smooth panning via MI_VPE_SetPortCrop; the zoom
 	 * magnitude is part of the framing preset (derived zoom_pct), not a
@@ -877,6 +893,7 @@ static const FieldAlias g_field_aliases[] = {
 	{ "video0.subFrameSync", "video0.sub_frame_sync" },
 	{ "video0.stripOverlap", "video0.strip_overlap" },
 	{ "video0.stripBalance", "video0.strip_balance" },
+	{ "video0.refreshStyle", "video0.refresh_style" },
 	{ "video0.intraRefreshQp", "video0.intra_refresh_qp" },
 	{ "video0.zoomX", "video0.zoom_x" },
 	{ "video0.zoomY", "video0.zoom_y" },
@@ -999,7 +1016,7 @@ int venc_api_field_supported_for_backend(const char *backend_name,
 			"video0.gop_size", "video0.min_qp", "video0.max_qp",
 			"video0.resilience", "video0.sub_frame_sync",
 			"video0.strips", "video0.strip_overlap",
-			"video0.strip_balance",
+			"video0.strip_balance", "video0.refresh_style",
 			"isp.gain_max", "isp.gain_min",
 			"isp.shutter_max_us", "isp.shutter_min_us", "isp.ae_fps",
 			"isp.anti_flicker_hz",
@@ -1235,12 +1252,13 @@ int venc_api_field_supported_for_backend(const char *backend_name,
 		return 0;
 
 	/* video0.sub_frame_sync and the strip keys are AR9311's camera/encoder
-	 * overlap (AR9311 returned above, and CV610's own list does not carry
-	 * them). */
+	 * overlap, video0.refresh_style its wave5 refresh (AR9311 returned
+	 * above, and CV610's own list does not carry them). */
 	if (strcmp(canonical_key, "video0.sub_frame_sync") == 0 ||
 	    strcmp(canonical_key, "video0.strips") == 0 ||
 	    strcmp(canonical_key, "video0.strip_overlap") == 0 ||
-	    strcmp(canonical_key, "video0.strip_balance") == 0)
+	    strcmp(canonical_key, "video0.strip_balance") == 0 ||
+	    strcmp(canonical_key, "video0.refresh_style") == 0)
 		return 0;
 
 	/* video0.slice_output is the CV610 encoder's early slice output.  The
@@ -1653,6 +1671,9 @@ static const char *validate_field_cfg(const VencConfig *cfg, const char *key)
 	if (strcmp(key, "video0.strip_balance") == 0 &&
 	    cfg->video0.strip_balance > VENC_STRIP_BALANCE_MAX)
 		return "video0.strip_balance must be 0..100";
+	if (strcmp(key, "video0.refresh_style") == 0 &&
+	    venc_config_refresh_style(cfg->video0.refresh_style) < 0)
+		return "video0.refresh_style must be one of: classic, rows, scattered";
 	if (strcmp(key, "video0.min_qp") == 0 || strcmp(key, "video0.max_qp") == 0) {
 		/* H.264/H.265 QP range; the SDK accepts min > max without
 		 * complaint and then behaves erratically (device-observed),
@@ -1752,6 +1773,7 @@ const char *venc_api_validate_loaded_config(const VencConfig *cfg)
 		"video0.strips",
 		"video0.strip_overlap",
 		"video0.strip_balance",
+		"video0.refresh_style",
 		"video0.zoom_x",
 		"video0.zoom_y",
 		"video0.framing",

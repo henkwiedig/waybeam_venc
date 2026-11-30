@@ -56,6 +56,33 @@ static inline void ar9311_encoder_refresh_plan(uint32_t height,
 	plan->cycle = (plan->total_rows + plan->rows - 1) / plan->rows;
 }
 
+/* The builder's wave5 refresh map (kernel patch 0013-media-wave5-map-driven-
+ * intra-refresh, V4L2_CID_WAVE5_REFRESH_STYLE): the driver forces a share of
+ * the CTUs to intra in each picture through the firmware's per-picture
+ * custom map, coded 6 QP finer than the rest, with constrained intra
+ * prediction, and takes the refresh period as the pictures per full refresh
+ * (at most AR9311_ENCODER_REFRESH_MAP_MAX). */
+#define AR9311_ENCODER_REFRESH_CLASSIC 0  /* the firmware's row band */
+#define AR9311_ENCODER_REFRESH_MAP_MAX 120
+
+/** Plan the refresh map for a picture @p height (> 0) lines tall that should
+ *  be refreshed every @p heal_ms at @p fps. */
+static inline void ar9311_encoder_refresh_map_plan(uint32_t height,
+	uint32_t heal_ms, uint32_t fps, Ar9311RefreshPlan *plan)
+{
+	uint32_t cycle = (fps * heal_ms + 500u) / 1000u;
+
+	if (cycle < 1)
+		cycle = 1;
+	if (cycle > AR9311_ENCODER_REFRESH_MAP_MAX)
+		cycle = AR9311_ENCODER_REFRESH_MAP_MAX;
+	plan->total_rows = (height + AR9311_ENCODER_REFRESH_ROW_LINES - 1) /
+		AR9311_ENCODER_REFRESH_ROW_LINES;
+	plan->period = cycle;
+	plan->rows = (plan->total_rows + cycle - 1) / cycle;
+	plan->cycle = cycle;
+}
+
 /* Sub-frame sync (the builder's 0004-media-wave5-sub-frame-sync kernel patch):
  * the encoder takes a camera buffer while the CVISP is still writing it and
  * works through it 64 lines at a time, each band released on a schedule
@@ -92,6 +119,9 @@ typedef struct {
 	                          * Ar9311RefreshPlan; no periodic IDR; 0 = off
 	                          * (needs the builder's wave5 intra-refresh
 	                          * kernel patch) */
+	uint32_t refresh_style;  /* video0.refresh_style (venc_config_refresh_
+	                          * style()); not CLASSIC needs the refresh map
+	                          * control, see ar9311_encoder_has_refresh_map() */
 	uint32_t min_qp;       /* 0 = driver default */
 	uint32_t max_qp;       /* 0 = driver default */
 	int mirror;            /* left-right, done by the encoder */
@@ -119,6 +149,10 @@ typedef struct {
 /** 1 when the encoder has the sub-frame sync controls, else 0.  Opens and
  *  closes the node without streaming, which leaves the firmware alone. */
 int ar9311_encoder_has_sfs(void);
+
+/** 1 when the encoder has the refresh map (V4L2_CID_WAVE5_REFRESH_STYLE),
+ *  else 0; like ar9311_encoder_has_sfs(). */
+int ar9311_encoder_has_refresh_map(void);
 
 /** Reset the VPU (see above), find the encoder node, program it for the
  *  camera geometry and @p params,

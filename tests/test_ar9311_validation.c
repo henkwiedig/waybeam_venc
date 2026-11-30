@@ -167,6 +167,19 @@ static int test_validation(void)
 	failures += expect_config("ar9311_reject_strip_balance_101", &cfg, 0);
 
 	valid_config(&cfg);
+	failures += expect("ar9311_refresh_style_default_classic",
+		strcmp(cfg.video0.refresh_style, "classic") == 0,
+		cfg.video0.refresh_style);
+	snprintf(cfg.video0.refresh_style, sizeof(cfg.video0.refresh_style),
+		"scattered");
+	failures += expect_config("ar9311_accept_refresh_style_scattered", &cfg,
+		1);
+	snprintf(cfg.video0.refresh_style, sizeof(cfg.video0.refresh_style),
+		"columns");
+	failures += expect_config("ar9311_reject_refresh_style_columns", &cfg,
+		0);
+
+	valid_config(&cfg);
 	cfg.audio.enabled = true;
 	failures += expect_config("ar9311_reject_audio", &cfg, 0);
 
@@ -224,6 +237,38 @@ static int test_refresh_plan(void)
 	failures += expect_plan("ar9311_refresh_robust", 1, 17, 1, 17);
 	failures += expect_plan("ar9311_refresh_3_shared_rows", 3, 8, 2, 9);
 	failures += expect_plan("ar9311_refresh_whole_picture", 34, 1, 17, 1);
+	return failures;
+}
+
+static int expect_map_plan(const char *name, uint32_t heal_ms,
+	uint32_t cycle, uint32_t rows)
+{
+	Ar9311RefreshPlan p;
+	char detail[96];
+
+	ar9311_encoder_refresh_map_plan(AR9311_HEIGHT, heal_ms, AR9311_FPS, &p);
+	snprintf(detail, sizeof(detail), "total %u period %u rows %u cycle %u",
+		p.total_rows, p.period, p.rows, p.cycle);
+	return expect(name, p.total_rows == 17 && p.period == cycle &&
+		p.cycle == cycle && p.rows == rows, detail);
+}
+
+/* The refresh map takes the heal window in pictures, at most 120. */
+static int test_refresh_map_plan(void)
+{
+	int failures = 0;
+
+	failures += expect_map_plan("ar9311_refresh_map_fast", 150, 9, 2);
+	failures += expect_map_plan("ar9311_refresh_map_balanced", 500, 30, 1);
+	failures += expect_map_plan("ar9311_refresh_map_robust", 1000, 60, 1);
+	failures += expect_map_plan("ar9311_refresh_map_capped", 5000, 120, 1);
+	failures += expect_map_plan("ar9311_refresh_map_at_least_1", 1, 1, 17);
+	failures += expect("ar9311_refresh_style_names",
+		venc_config_refresh_style("classic") == 0 &&
+		venc_config_refresh_style("rows") == 1 &&
+		venc_config_refresh_style("scattered") == 2 &&
+		venc_config_refresh_style("Rows") == -1 &&
+		venc_config_refresh_style(NULL) == -1, NULL);
 	return failures;
 }
 
@@ -470,7 +515,8 @@ static int test_strips_rate(void)
 int main(void)
 {
 	int failures = test_validation() + test_mutability() +
-		test_refresh_plan() + test_sfs_schedule() + test_strips_plan() +
+		test_refresh_plan() + test_refresh_map_plan() +
+		test_sfs_schedule() + test_strips_plan() +
 		test_strips_rate();
 
 	printf("ar9311 validation: %s\n", failures ? "FAILED" : "ok");

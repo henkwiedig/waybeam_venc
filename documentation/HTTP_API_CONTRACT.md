@@ -18,7 +18,7 @@
   - `read_only` — cannot be changed via API.
 
 ## Contract Version
-- `contract_version`: `0.44.0`
+- `contract_version`: `0.45.0`
 - `status`: `active`
 
 ## Per-Backend Field Support
@@ -50,6 +50,7 @@
 | `video0.strips` | **false** | **false** | **false** (AR9311 only, **from 0.38.0**) |
 | `video0.stripOverlap` | **false** | **false** | **false** (AR9311 only, **from 0.39.0**) |
 | `video0.stripBalance` | **false** | **false** | **false** (AR9311 only, **from 0.43.0**) |
+| `video0.refreshStyle` | **false** | **false** | **false** (AR9311 only, **from 0.45.0**) |
 | `outgoing.server` / `outgoing.enabled` mutability | live | live | **live from 0.26.0** (restart_required before) |
 | `outgoing.server` that cannot be brought up | inert output, craft runs (**from 0.82.0**) | same | same |
 
@@ -116,8 +117,8 @@ Response `200`:
 {
   "ok": true,
   "data": {
-    "app_version": "0.101.1",
-    "contract_version": "0.44.0",
+    "app_version": "0.102.0",
+    "contract_version": "0.45.0",
     "config_schema_version": "1.0.0",
     "backend": "star6e"
   }
@@ -341,7 +342,7 @@ including `fpv.roiQp`, `fpv.roiEnabled`, `fpv.roiSteps`, `fpv.roiCenter`,
 `video0.sceneThreshold`, `video0.sceneHoldoff`,
 `video0.intraRefreshMode`, `video0.intraRefreshLines`, `video0.subFrameSync`,
 `video0.strips`, `video0.stripOverlap`, `video0.stripBalance`,
-`video0.intraRefreshQp`, `video0.zoomX`, `video0.zoomY`, `video0.framing`,
+`video0.refreshStyle`, `video0.intraRefreshQp`, `video0.zoomX`, `video0.zoomY`, `video0.framing`,
 `outgoing.maxPayloadSize`,
 `outgoing.audioPort`, `system.webPort`, and `system.overclockLevel`.
 
@@ -802,6 +803,15 @@ curl "http://<device-ip>/api/v1/live/set?video0.maxFramePct=150"
 - `0` (the default) shares by lines, as before 0.43.0. `100` brings the strips' QPs together; `50` aims at half the gap, assuming a strip's QP moves 6 per halving of its bits (a plain strip that does not spend its share moves less, so less of the gap closes).
 - **Cost: latency.** The last strip is sent after the camera has finished, the others while it is still writing, so bits moved into the last strip delay the picture by their time on the radio. Measured on a P1 bench at 22 Mbit/s, plain top and busy bottom, capture -> goggles: `0` 22.4 ms (QP 19.9/24.2), `50` 23.6 ms (20.4/23.6), `100` 26.2 ms (22.0/22.5).
 - The 10 s strips line of the log reports each strip's mean QP and current share.
+- `supported:false` on Star6E, Maruko and CV610.
+
+`video0.refreshStyle` (`video0.refresh_style`; string, `classic` | `rows` | `scattered`, default `classic`; restart-required, persisted; a `ui` block with `control` "select") is how the AR9311 codes the intra refresh of a `video0.resilience` refresh preset. Anything else is refused with `409 validation_failed`; an unknown value in `/etc/waybeam.json` logs a warning and keeps `classic`.
+
+- `classic`: the firmware's band of intra CTU rows, as before 0.45.0.
+- `rows`: the refresh through the wave5 per-picture custom map (OpenIPC builder kernel patch `0013-media-wave5-map-driven-intra-refresh`): rows of CTUs from the top, coded 6 QP finer than the rest of the picture, which is coded 1 QP coarser, with constrained intra prediction. One refresh takes the preset's heal window, in pictures (`racing` 9, `endurance` 30), in every strip.
+- `scattered`: the same, with the refreshed CTUs spread over the picture. For tests.
+- On a kernel without the patch, `rows` and `scattered` log a warning and run as `classic`. Without a refresh preset (`off`, `rescue`, `quality`) the field does nothing.
+- `GET /api/v1/intra/status`: `total_rows` stays the picture's 64-line rows (17); `lines.effective` is the rows a picture refreshes, rounded up (`racing` 2, `endurance` 1).
 - `supported:false` on Star6E, Maruko and CV610.
 
 ### `GET /api/v1/restart`
@@ -2083,6 +2093,7 @@ in Notes. As of `contract_version: 0.29.0`:
 | `isp.aeEngine` ("sdk" only) | applied | applied | Unified AE selector landed in 0.10.13.  `custom` (userspace AE governor) is RETIRED — Maruko in 0.22.0, Star6E in 0.47.0 — and the value was **removed** in 0.47.0.  `sdk` is the only accepted value; any other (e.g. a stale `custom`) warns and falls back to `sdk`.  Both backends run the SDK firmware/bin AE for convergence plus a supervisory thread that enforces the `isp.gain*`/`isp.shutter*` limits.  CV610 has no such thread and reports `isp.aeEngine` unsupported: its ISP owns AE outright, and the two ceilings it does honour are written straight into `ot_isp_exposure_attr.auto_attr` instead. |
 
 ## Change Log (Contract)
+- `0.45.0` (additive — refresh style on AR9311): adds `video0.refreshStyle` (`video0.refresh_style`), string `classic` | `rows` | `scattered`, default `classic` (the firmware's row refresh, as before), restart-required, persisted: how a refresh preset's intra refresh is coded; `rows` and `scattered` drive it through the wave5 custom map of builder kernel patch 0013 and fall back to `classic` without it. `supported:false` on Star6E, Maruko and CV610. See "`video0.refreshStyle`".
 - `0.44.0` (additive — frame decimation and a lower bitrate floor on AR9311): `video0.fpsDivisor` (`video0.fps_divisor`) becomes supported and live on AR9311, with CV610's semantics (uint `1..4`, runtime-only, boots `1`, the `video0.bitrate` floor divided by it, a sub-floor rate saved as the floor); `/api/v1/fps/live` reports the decimated rate. The AR9311 `video0.bitrate` floor drops from 1000 to **500** kbps. See "`video0.fpsDivisor` (CV610, AR9311)".
 - `0.43.0` (additive — strip balance on AR9311): adds `video0.stripBalance` (`video0.strip_balance`), uint `0`..`100`, default `0` (by lines, as before), restart-required, persisted: the share of the quality gap between the strips that the bitrate closes, by moving bitrate toward the strip with the higher slice QP (`0` = shared by lines, the behaviour before). `video0.bitrate` stays the total. `supported:false` on Star6E, Maruko and CV610. See "`video0.strips` (AR9311) — Strips".
 - `0.42.0` (additive — tone pages follow the exposure on AR9311): `GET /api/v1/ae` on AR9311 adds `toneScalar`, the position of the AE's exposure on the sensor tuning file's exposure table that the ISP's gamma curve and DRC profile are selected and blended on (the vendor's AEC trigger scalar; `-1` while the pages are pinned, e.g. with no exposure table in the sensor's tuning file).  `GET /api/v1/awb` on AR9311 adds `ccmCt`, the colour temperature (kelvin) the AWB last gave the ISP driver's colour stages (colour matrix bank blend and cm saturation column; `0` when none was given, e.g. a driver without `colour_temp`).  The SC231AI's white balance is re-anchored on stock: a three-point illuminant locus (warm 269/834 at 2800 K, mid 400/644 at 4000 K, daylight 537/474 at 6500 K), which moves what `isp.awbMode=ct_manual` gives for an `isp.awbCt` (6500 K is now 537/474, 4000 K 400/644); no other field changes.

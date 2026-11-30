@@ -97,6 +97,35 @@ the picture (wave5 cyclic intra refresh, `intra_refresh_mode` CTU rows).
   `V4L2_CID_MPEG_VIDEO_INTRA_REFRESH_PERIOD(_TYPE)` (cyclic) through a P1
   kernel patch. On a kernel without it, a refresh preset fails the encoder
   open and the message names the missing patch.
+- **Style** (`video0.refreshStyle`, restart, default `classic`): how the
+  refresh is coded.
+  - `classic` is the firmware's band of intra rows described above. The
+    band is visibly softer than the inter-coded picture around it (bench,
+    flight footage at 12 Mbit/s: 10.5 % less fine detail in a refreshed
+    block), the "wave" pilots see sweeping down. Intra prediction reaches
+    into rows not yet refreshed, so after a loss the top strip took 45-56
+    frames to come clean (live, 60 fps). With strips the period planned on
+    17 rows gives the 10- and 9-row strips cycles of 10 and 9 that drift
+    against each other, and `endurance`'s period 17 codes the top strip
+    all-intra about every 10 frames (detail 0.59 against `racing`'s 0.82).
+  - `rows` runs the refresh through the per-picture custom map of builder
+    kernel patch 0013 (`V4L2_CID_WAVE5_REFRESH_STYLE`): each picture forces
+    its share of CTUs to intra, coded 6 QP finer than the rest, which are 1
+    QP coarser, with constrained intra prediction, so the refreshed CTUs
+    never predict from stale pixels. The period is the heal window in
+    pictures (`ar9311_encoder_refresh_map_plan()`): 9 for `racing`, 30 for
+    `endurance`, the same in both strips, so they renew in step. Bench:
+    refreshed blocks 2.5 % less detail instead of 10.5 %, a late decoder
+    clean after 15-19 frames (live: 9); `endurance` detail 1.03.
+  - `scattered` refreshes CTUs spread over the whole picture instead of rows
+    (bench: -1.9 %, clean after 24-47 frames). For tests.
+  - The map changes the firmware's rate control: with the QP map on, its
+    CU-level rate control stops, and only an offset on all the other CTUs
+    moves the bitrate. With the rest 1 QP coarser, bench targets of 1-22
+    Mbit/s came out 2-9 % over with `racing` and 10-14 % under with
+    `endurance` (`classic` within 7 %).
+  - On a kernel without patch 0013 `rows` and `scattered` log a warning and
+    run as `classic`.
 
 Measured on a P1 with `racing` at 14 Mbit/s: P-frames average 28 KB and
 peak at 39 KB, and the only I-frame is 51 KB. Over the radio for 60 s:
@@ -503,7 +532,7 @@ Exactly one mode, which is all the open camera chain delivers today:
 | `isp.gainMax`, `isp.gainMin`, `isp.shutterMaxUs`, `isp.shutterMinUs` (AE limits), `isp.antiFlickerHz` | live |
 | `isp.awbMode`, `isp.awbCt`, `isp.awbFps` (white balance) | live |
 | `isp.aeFps` (AE decision rate) | restart |
-| `image.mirror`, `image.flip` (both = 180 degrees; at the sensor, encoder-side on a kernel without the orientation parameter), `video0.resilience` (intra-refresh presets, see above), `video0.subFrameSync`, `video0.strips`, `video0.stripOverlap`, `video0.stripBalance` (see above), `video0.gopSize` (IDR period, max 2047 frames; only with resilience `off`), `video0.minQp`/`maxQp`, `outgoing.connectedUdp`, `system.webPort` | restart |
+| `image.mirror`, `image.flip` (both = 180 degrees; at the sensor, encoder-side on a kernel without the orientation parameter), `video0.resilience` (intra-refresh presets, see above), `video0.subFrameSync`, `video0.strips`, `video0.stripOverlap`, `video0.stripBalance`, `video0.refreshStyle` (see above), `video0.gopSize` (IDR period, max 2047 frames; only with resilience `off`), `video0.minQp`/`maxQp`, `outgoing.connectedUdp`, `system.webPort` | restart |
 
 ### Bitrate floor and frame decimation
 
