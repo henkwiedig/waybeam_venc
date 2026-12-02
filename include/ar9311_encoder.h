@@ -66,6 +66,11 @@ static inline void ar9311_encoder_refresh_plan(uint32_t height,
 #define AR9311_ENCODER_REFRESH_SCATTERED 2  /* map, CTUs spread out */
 #define AR9311_ENCODER_REFRESH_MAP_MAX 120
 
+/* The builder's wave5 focus offsets (kernel patch 0014-media-wave5-focus-qp-
+ * offsets, V4L2_CID_WAVE5_FOCUS_QP): a QP offset per 32-pixel column, added
+ * to the refresh map, settable while streaming. */
+#define AR9311_ENCODER_FOCUS_COLUMNS 64
+
 /** Plan the refresh map for a picture @p height (> 0) lines tall that should
  *  be refreshed every @p heal_ms at @p fps. */
 static inline void ar9311_encoder_refresh_map_plan(uint32_t height,
@@ -154,6 +159,15 @@ int ar9311_encoder_has_sfs(void);
 /** 1 when the encoder has the refresh map (V4L2_CID_WAVE5_REFRESH_STYLE),
  *  else 0; like ar9311_encoder_has_sfs(). */
 int ar9311_encoder_has_refresh_map(void);
+
+/** 1 when the encoder takes focus offsets (V4L2_CID_WAVE5_FOCUS_QP), else
+ *  0; like ar9311_encoder_has_sfs(). */
+int ar9311_encoder_has_focus(void);
+
+/** Set the focus offsets, AR9311_ENCODER_FOCUS_COLUMNS of them (all 0 is
+ *  off), before STREAMON or live: they count from the next picture, and only
+ *  with a refresh map.  Returns 0 or -1. */
+int ar9311_encoder_set_focus(Ar9311Encoder *enc, const int32_t *cols);
 
 /** Reset the VPU (see above), find the encoder node, program it for the
  *  camera geometry and @p params,

@@ -188,6 +188,16 @@ int pipeline_common_roi_region(uint32_t width, uint32_t height,
 	float center_frac, int qp, int steps, int index,
 	PipelineRoiBand *out);
 
+/** The regions of pipeline_common_roi_region() as one QP delta per column
+ * @p col_px wide, for an encoder that takes a QP map instead of regions
+ * (AR9311's wave5): @p out gets @p cols entries from the left, a higher
+ * region over a lower one as above, 0 outside every region.  The regions are
+ * 32-aligned and full height, so with @p col_px 32 each column is all of a
+ * region or none of it. */
+void pipeline_common_roi_columns(uint32_t width, uint32_t height,
+	float center_frac, int qp, int steps, uint32_t col_px, int32_t *out,
+	int cols);
+
 /** Upper bound the live-apply path accepts for video0.fps.
  *
  * A live `fps` request above the current sensor mode's max is intentionally

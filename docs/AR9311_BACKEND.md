@@ -139,6 +139,46 @@ peak at 39 KB, and the only I-frame is 51 KB. Over the radio for 60 s:
 0 RTP gaps, 0 IDR requests from the ground, frame writes 6-10 ms at most
 (70-99 ms with IDRs), capture to write 12 ms (25-31 ms), and 0 camera skips.
 
+## Focus mode (`fpv.roi*`)
+
+The centre keeps its detail at a low bitrate while the edges pay for it,
+as on CV610. `fpv.roiEnabled` / `roiQp` / `roiSteps` / `roiCenter` (live)
+give the same regions (`pipeline_common_roi_columns()`), which reach wave5
+as a QP offset per 32-pixel column in the refresh map. That needs:
+
+- builder kernel patch 0014 (`V4L2_CID_WAVE5_FOCUS_QP`). Without it the
+  fields are advertised unsupported.
+- a refresh map: `video0.refreshStyle` `rows` or `scattered`, so
+  `racing` with `auto`. With `classic` or no refresh preset,
+  `roiEnabled` logs that it has no effect.
+
+ar8030-transport's tx `-F 3000` switches it on below 3 Mbit/s, as on the
+Ascent.
+
+wave5's rate control does not make up for the map. P1 bench, flight
+footage, `scattered`, two strips, delivered Mbit/s:
+
+| Target | No focus | CV610's values for `roiQp -20` (edges +20, ring +10, centre 0) | Shifted (+14, +4, -6) |
+|---|---|---|---|
+| 1 | 1.10 | 0.75 | 1.49 |
+| 2 | 2.12 | 1.12 | 2.22 |
+| 3 | 3.13 | 1.41 | 2.84 |
+| 6 | 6.19 | 2.15 | |
+
+- CV610's own values left the centre with *less* detail.
+- `ar9311_focus_columns()` therefore shifts the regions until
+  2^(-offset/6), the bits a column costs against no offset, averages 1
+  over the width. That gave the centre (the middle 40 % of the width)
+  63 / 31 / 20 % more detail at 1 / 2 / 3 Mbit/s. The edges then sit at
+  the QP ceiling.
+- While focus is on, a trim scales the encoders' rate once a second from
+  what was delivered against the target (`ar9311_focus_trim_step()`: 3/4
+  of the way, at most 4/3 a step, 0.25-1.5, nothing within 3 %). It goes
+  back to 1 when focus switches. The strips report adds `focus trim`.
+- Live, tx `-F 3000 -x 2000`: 1.90-1.93 Mbit/s with focus off. With focus
+  on it settled in ~3 s at 2.00 ± 0.02 Mbit/s (trim 1.28: the static bench
+  scene undershoots with the coarse edges).
+
 ## Sub-frame sync
 
 `video0.subFrameSync` (restart; on in the AR9311 default config) overlaps
@@ -538,6 +578,7 @@ Exactly one mode, which is all the open camera chain delivers today:
 | `outgoing.enabled`, `outgoing.server`, `outgoing.maxPayloadSize`, `system.verbose` | live |
 | `isp.gainMax`, `isp.gainMin`, `isp.shutterMaxUs`, `isp.shutterMinUs` (AE limits), `isp.antiFlickerHz` | live |
 | `isp.awbMode`, `isp.awbCt`, `isp.awbFps` (white balance) | live |
+| `fpv.roiEnabled`, `fpv.roiQp`, `fpv.roiSteps`, `fpv.roiCenter` (focus mode, kernel patch 0014, refresh map only) | live |
 | `isp.aeFps` (AE decision rate) | restart |
 | `image.mirror`, `image.flip` (both = 180 degrees; at the sensor, encoder-side on a kernel without the orientation parameter), `video0.resilience` (intra-refresh presets, see above), `video0.subFrameSync`, `video0.strips`, `video0.stripOverlap`, `video0.stripBalance`, `video0.refreshStyle` (see above), `video0.gopSize` (IDR period, max 2047 frames; only with resilience `off`), `video0.minQp`/`maxQp`, `outgoing.connectedUdp`, `system.webPort` | restart |
 
@@ -567,7 +608,7 @@ the floor.
 
 `GET /request/idr` works (forced keyframe on the next frame, rate limited).
 Picture controls are on `/api/v1/iq` (above), not config fields.
-Everything else — ISP tuning, audio, recording, snapshot, ROI,
+Everything else — ISP tuning, audio, recording, snapshot,
 SVC-T resilience presets, slicing, debug OSD — is advertised unsupported and
 rejected: `ar9311_validate_config()` (`src/ar9311_validation.c`) and the
 field list in `src/venc_api.c` say exactly what runs.

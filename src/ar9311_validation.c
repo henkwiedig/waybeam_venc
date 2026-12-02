@@ -129,6 +129,8 @@ int ar9311_field_is_restart_only(const char *field_key)
 		"isp.awb_mode", "isp.awb_ct", "isp.awb_fps",
 		"outgoing.enabled", "outgoing.server",
 		"outgoing.max_payload_size",
+		"fpv.roi_enabled", "fpv.roi_qp", "fpv.roi_steps",
+		"fpv.roi_center",
 	};
 	size_t i;
 

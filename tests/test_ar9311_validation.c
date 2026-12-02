@@ -1,9 +1,11 @@
 #include "ar9311_encoder.h"
+#include "ar9311_focus.h"
 #include "ar9311_strips.h"
 #include "ar9311_validation.h"
 #include "venc_api.h"
 #include "venc_config.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -252,6 +254,54 @@ static int expect_map_plan(const char *name, uint32_t heal_ms,
 		p.total_rows, p.period, p.rows, p.cycle);
 	return expect(name, p.total_rows == 17 && p.period == cycle &&
 		p.cycle == cycle && p.rows == rows, detail);
+}
+
+/* Focus: CV610's regions for fpv.roi*, per 32-pixel column, shifted until the
+ * bits average out; and the rate trim. */
+static int test_focus(void)
+{
+	VencConfig cfg;
+	int32_t c[AR9311_ENCODER_FOCUS_COLUMNS];
+	int failures = 0, i, ok = 1;
+
+	valid_config(&cfg);
+	failures += expect("ar9311_focus_off_by_default",
+		ar9311_focus_columns(&cfg, c) == 0 && c[0] == 0 && c[30] == 0,
+		NULL);
+	cfg.fpv.roi_enabled = true;
+	cfg.fpv.roi_qp = -20;
+	cfg.fpv.roi_steps = 2;
+	cfg.fpv.roi_center = 0.4;
+	failures += expect("ar9311_focus_on", ar9311_focus_columns(&cfg, c) == 1,
+		NULL);
+	/* CV610: edges (0-287, 1632-1919 px) +20, ring (288-575, 1344-1631)
+	 * +10, centre (576-1343) 0; here each 6 lower */
+	for (i = 0; i < AR9311_ENCODER_FOCUS_COLUMNS; i++) {
+		int want = i >= 60 ? 0 : i < 9 || i >= 51 ? 14 :
+			i < 18 || i >= 42 ? 4 : -6;
+
+		if (c[i] != want)
+			ok = 0;
+	}
+	failures += expect("ar9311_focus_cv610_bands_shifted", ok, NULL);
+	cfg.fpv.roi_qp = 0;
+	failures += expect("ar9311_focus_qp_0_off",
+		ar9311_focus_columns(&cfg, c) == 0 && c[0] == 0, NULL);
+	cfg.fpv.roi_qp = -30;
+	(void)ar9311_focus_columns(&cfg, c);
+	failures += expect("ar9311_focus_qp_clamped_20", c[0] == 14 &&
+		c[30] == -6, NULL);
+
+	failures += expect("ar9311_focus_trim_step",
+		ar9311_focus_trim_step(1.0, 1.02) == 1.0 &&
+		ar9311_focus_trim_step(1.0, 0.0) == 1.0 &&
+		ar9311_focus_trim_step(1.0, 1.49) == 0.75 &&
+		fabs(ar9311_focus_trim_step(1.0, 1.10) - pow(1.10, -0.75)) <
+			1e-9 &&
+		fabs(ar9311_focus_trim_step(1.0, 0.5) - 4.0 / 3.0) < 1e-9 &&
+		ar9311_focus_trim_step(1.4, 0.5) == AR9311_FOCUS_TRIM_MAX &&
+		ar9311_focus_trim_step(0.3, 2.0) == AR9311_FOCUS_TRIM_MIN, NULL);
+	return failures;
 }
 
 /* The refresh map takes the heal window in pictures, at most 120. */
@@ -530,7 +580,7 @@ static int test_strips_rate(void)
 int main(void)
 {
 	int failures = test_validation() + test_mutability() +
-		test_refresh_plan() + test_refresh_map_plan() +
+		test_refresh_plan() + test_refresh_map_plan() + test_focus() +
 		test_sfs_schedule() + test_strips_plan() +
 		test_strips_rate();
 

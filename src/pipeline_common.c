@@ -459,3 +459,26 @@ int pipeline_common_roi_region(uint32_t width, uint32_t height,
 	out->qp = -qp;
 	return out->width && out->height ? 0 : -1;
 }
+
+void pipeline_common_roi_columns(uint32_t width, uint32_t height,
+	float center_frac, int qp, int steps, uint32_t col_px, int32_t *out,
+	int cols)
+{
+	int regions = pipeline_common_roi_region_count(qp, steps), i, c;
+
+	for (c = 0; c < cols; c++)
+		out[c] = 0;
+	for (i = 0; col_px && i < regions; i++) {
+		PipelineRoiBand band;
+
+		if (pipeline_common_roi_region(width, height, center_frac, qp,
+		    steps, i, &band) != 0)
+			continue;
+		for (c = 0; c < cols; c++) {
+			uint32_t x = (uint32_t)c * col_px;
+
+			if (x >= band.x && x < band.x + band.width)
+				out[c] = band.qp;
+		}
+	}
+}
