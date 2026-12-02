@@ -1060,8 +1060,9 @@ int venc_api_field_supported_for_backend(const char *backend_name,
 
 	/* AR9311: exactly the fields ar9311_runtime.c reads (the isp.* ones are
 	 * the AE limits and rate, ar9311_ae.c, and the white balance mode and
-	 * rate, ar9311_awb.c).  Everything else -- ISP tuning,
-	 * audio, recording, snapshot, ROI, resilience, slicing -- is not
+	 * rate, ar9311_awb.c; fpv.roi_* the focus offsets, ar9311_focus.c, on a
+	 * kernel that takes them).  Everything else -- ISP tuning,
+	 * audio, recording, snapshot, slicing -- is not
 	 * implemented there, so it is advertised unsupported and rejected before
 	 * mutation rather than accepted and ignored. */
 	if (backend_name && strcmp(backend_name, "ar9311") == 0) {
@@ -1075,6 +1076,9 @@ int venc_api_field_supported_for_backend(const char *backend_name,
 			"video0.resilience", "video0.sub_frame_sync",
 			"video0.strips", "video0.strip_overlap",
 			"video0.strip_balance", "video0.refresh_style",
+			/* focus: wave5 kernel patch 0014, see below */
+			"fpv.roi_enabled", "fpv.roi_qp",
+			"fpv.roi_steps", "fpv.roi_center",
 			"isp.gain_max", "isp.gain_min",
 			"isp.shutter_max_us", "isp.shutter_min_us", "isp.ae_fps",
 			"isp.anti_flicker_hz",
@@ -1089,8 +1093,15 @@ int venc_api_field_supported_for_backend(const char *backend_name,
 		size_t i;
 
 		for (i = 0; i < sizeof(supported) / sizeof(supported[0]); ++i) {
-			if (strcmp(canonical_key, supported[i]) == 0)
-				return 1;
+			if (strcmp(canonical_key, supported[i]) != 0)
+				continue;
+			/* fpv.roi_* only on a kernel with the focus offsets:
+			 * ar9311_init() sets apply_roi_qp then.  Before the
+			 * AR9311 backend registers, answer from the list. */
+			if (g_cb && strcmp(g_backend, "ar9311") == 0 &&
+			    strncmp(canonical_key, "fpv.roi_", 8) == 0)
+				return g_cb->apply_roi_qp != NULL;
+			return 1;
 		}
 		return 0;
 	}

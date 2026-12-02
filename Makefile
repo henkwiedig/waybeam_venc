@@ -125,6 +125,7 @@ CV610_SRC := src/main.c src/backend_cv610.c src/cv610_runtime.c \
 	src/device_id.c src/venc_respawn.c
 AR9311_SRC := src/main.c src/backend_ar9311.c src/ar9311_runtime.c \
 	src/ar9311_capture.c src/ar9311_encoder.c src/ar9311_merge.c src/ar9311_validation.c \
+	src/ar9311_focus.c \
 	src/ar9311_v4l2.c src/ar9311_ae.c src/ar9311_awb.c src/ar9311_picture.c src/ar9311_iq.c \
 	src/backend.c \
 	src/venc_config.c src/venc_httpd.c src/venc_api.c src/venc_webui.c \
@@ -595,7 +596,7 @@ $(CV610_VALIDATION_TEST): tests/test_cv610_validation.c src/cv610_validation.c \
 
 # PLATFORM_AR9311: the backend's own bitrate floor (venc_config.h).
 $(AR9311_VALIDATION_TEST): tests/test_ar9311_validation.c \
-		src/ar9311_validation.c src/pipeline_common.c \
+		src/ar9311_validation.c src/ar9311_focus.c src/pipeline_common.c \
 		src/intra_refresh.c src/venc_config.c src/codec_config.c lib/cJSON.c
 	$(HOST_CC) $(HOST_CFLAGS) -DPLATFORM_AR9311 -Werror $^ -ldl -lm -o $@
 

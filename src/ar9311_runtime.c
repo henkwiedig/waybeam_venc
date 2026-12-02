@@ -4,6 +4,7 @@
 #include "ar9311_awb.h"
 #include "ar9311_capture.h"
 #include "ar9311_encoder.h"
+#include "ar9311_focus.h"
 #include "ar9311_iq.h"
 #include "ar9311_merge.h"
 #include "ar9311_strips.h"
@@ -94,6 +95,14 @@ typedef struct {
 	 * camera frames on the feeding thread. */
 	uint32_t fps_divisor;
 	uint32_t feed_phase;
+	/* fpv.roi* focus (ar9311_focus.h).  map_refresh: the refresh map is on,
+	 * which focus needs.  While focus is on, focus_trim scales the encoders'
+	 * rate (g_ar9311_rate_mutex), and the window below, kept by the encode
+	 * loop, sets it from what was delivered against the target. */
+	int map_refresh;
+	int focus_on;
+	double focus_trim;
+	uint64_t focus_t0_us, focus_bytes0, focus_target_sum, focus_target_n;
 	int verbose;
 
 	uint64_t frames;
@@ -227,7 +236,11 @@ static int ar9311_strips_set_rates(Ar9311RunnerContext *ctx, uint32_t kbps)
  * the size it has at the full rate.  With g_ar9311_rate_mutex held. */
 static int ar9311_set_rates(Ar9311RunnerContext *ctx, uint32_t kbps)
 {
-	const uint32_t rate = kbps * ar9311_fps_divisor(ctx);
+	uint32_t rate = kbps * ar9311_fps_divisor(ctx);
+
+	/* focus: the rate that delivers kbps with the focus map on */
+	if (ctx->focus_on)
+		rate = (uint32_t)((double)rate * ctx->focus_trim + 0.5);
 
 	if (ctx->strips)
 		return ar9311_strips_set_rates(ctx, rate);
@@ -247,6 +260,107 @@ static int ar9311_apply_bitrate(uint32_t kbps)
 		__atomic_store_n(&ctx->live_bitrate, kbps, __ATOMIC_RELEASE);
 	pthread_mutex_unlock(&g_ar9311_rate_mutex);
 	return rc != 0 ? -1 : 0;
+}
+
+/* fpv.roi*, at start and live: the focus offsets on every encoder, and the
+ * trim back to 1 whenever focus goes on or off.  Without the refresh map the
+ * offsets would do nothing, so they stay 0 and the log says why. */
+static int ar9311_apply_focus(Ar9311RunnerContext *ctx)
+{
+	int32_t cols[AR9311_ENCODER_FOCUS_COLUMNS];
+	int on = ar9311_focus_columns(&ctx->config, cols);
+	int n = ctx->strips ? ctx->strips : 1, k, rc = 0;
+
+	if (on && !ctx->map_refresh) {
+		printf("> [ar9311] focus: fpv.roiEnabled has no effect without "
+			"the refresh map (video0.refreshStyle rows or scattered, "
+			"auto with racing)\n");
+		on = 0;
+		memset(cols, 0, sizeof(cols));
+	}
+	for (k = 0; k < n; k++)
+		if (ar9311_encoder_set_focus(ctx->strips ? ctx->se[k] :
+		    &ctx->encoder, cols) != 0)
+			rc = -1;
+	pthread_mutex_lock(&g_ar9311_rate_mutex);
+	if (rc == 0 && on != ctx->focus_on) {
+		ctx->focus_on = on;
+		ctx->focus_trim = 1.0;
+		ctx->focus_t0_us = 0;
+		if (ar9311_set_rates(ctx, __atomic_load_n(&ctx->live_bitrate,
+		    __ATOMIC_ACQUIRE)) != 0)
+			rc = -1;
+		if (on)
+			printf("> [ar9311] focus on: edges %+d, centre %+d QP "
+				"(fpv.roiQp %d, %u steps, centre %.2f)\n",
+				(int)cols[0], (int)cols[AR9311_WIDTH /
+				AR9311_FOCUS_COL_PX / 2], ctx->config.fpv.roi_qp,
+				ctx->config.fpv.roi_steps,
+				ctx->config.fpv.roi_center);
+		else
+			printf("> [ar9311] focus off\n");
+	}
+	pthread_mutex_unlock(&g_ar9311_rate_mutex);
+	return rc;
+}
+
+static int ar9311_apply_roi_qp(int qp)
+{
+	Ar9311RunnerContext *ctx = g_ar9311_runner;
+
+	(void)qp;
+	return ctx ? ar9311_apply_focus(ctx) : -1;
+}
+
+/* Per published picture, on the encode loop: the target it was meant for. */
+static void ar9311_focus_account(Ar9311RunnerContext *ctx)
+{
+	if (!__atomic_load_n(&ctx->focus_on, __ATOMIC_ACQUIRE))
+		return;
+	ctx->focus_target_sum += __atomic_load_n(&ctx->live_bitrate,
+		__ATOMIC_ACQUIRE);
+	ctx->focus_target_n++;
+}
+
+/* Once a second while focus is on: the trim from what the last window
+ * delivered against the targets of its pictures. */
+static void ar9311_focus_tick(Ar9311RunnerContext *ctx, uint64_t now)
+{
+	uint64_t bytes = __atomic_load_n(&ctx->bytes, __ATOMIC_RELAXED);
+	double delivered, target, trim;
+
+	if (!__atomic_load_n(&ctx->focus_on, __ATOMIC_ACQUIRE))
+		return;
+	if (!ctx->focus_t0_us) {
+		ctx->focus_t0_us = now;
+		ctx->focus_bytes0 = bytes;
+		ctx->focus_target_sum = ctx->focus_target_n = 0;
+		return;
+	}
+	if (now - ctx->focus_t0_us < 1000000ull)
+		return;
+	delivered = (double)(bytes - ctx->focus_bytes0) * 8.0 * 1000.0 /
+		(double)(now - ctx->focus_t0_us);
+	target = ctx->focus_target_n ?
+		(double)ctx->focus_target_sum / (double)ctx->focus_target_n : 0.0;
+	ctx->focus_t0_us = now;
+	ctx->focus_bytes0 = bytes;
+	ctx->focus_target_sum = ctx->focus_target_n = 0;
+	if (!(target > 0.0))
+		return;
+	pthread_mutex_lock(&g_ar9311_rate_mutex);
+	if (ctx->focus_on) {
+		trim = ar9311_focus_trim_step(ctx->focus_trim, delivered / target);
+		if (trim != ctx->focus_trim) {
+			ctx->focus_trim = trim;
+			(void)ar9311_set_rates(ctx, __atomic_load_n(
+				&ctx->live_bitrate, __ATOMIC_ACQUIRE));
+		}
+		if (__atomic_load_n(&ctx->verbose, __ATOMIC_ACQUIRE))
+			printf("> [ar9311] focus: %.0f of %.0f kbps, trim %.2f\n",
+				delivered, target, ctx->focus_trim);
+	}
+	pthread_mutex_unlock(&g_ar9311_rate_mutex);
 }
 
 /* video0.fps_divisor, live: one camera frame in N from the next one on, the
@@ -607,7 +721,8 @@ static char *ar9311_query_awb_info(void)
 	return ar9311_awb_status_json(g_ar9311_runner->awb);
 }
 
-static const VencApplyCallbacks g_ar9311_apply_callbacks = {
+/* Not const: apply_roi_qp is set when the kernel takes focus offsets. */
+static VencApplyCallbacks g_ar9311_apply_callbacks = {
 	.apply_bitrate = ar9311_apply_bitrate,
 	.apply_fps_divisor = ar9311_apply_fps_divisor,
 	.apply_verbose = ar9311_apply_verbose,
@@ -856,6 +971,7 @@ static void ar9311_publish_frame(Ar9311RunnerContext *ctx,
 	ar9311_observe_transport(ctx);
 	frames = __atomic_add_fetch(&ctx->frames, 1, __ATOMIC_RELAXED);
 	__atomic_add_fetch(&ctx->bytes, len, __ATOMIC_RELAXED);
+	ar9311_focus_account(ctx);
 	pipeline_common_rate_watch(&ctx->rate_watch, &ctx->config,
 		(uint32_t)len, wb_monotonic_us());
 	if (__atomic_load_n(&ctx->verbose, __ATOMIC_ACQUIRE) &&
@@ -1013,6 +1129,8 @@ static void ar9311_plan_refresh(Ar9311RunnerContext *ctx,
 	}
 	params->refresh_period = plan.period;
 	params->refresh_style = plan.period ? (uint32_t)style : 0;
+	ctx->map_refresh = plan.period &&
+		style != AR9311_ENCODER_REFRESH_CLASSIC;
 
 	memset(&st, 0, sizeof(st));
 	snprintf(st.mode_name, sizeof(st.mode_name), "%s",
@@ -1266,6 +1384,7 @@ static void ar9311_strips_publish(Ar9311RunnerContext *ctx, int k,
 		return;
 	ar9311_observe_transport(ctx);
 	__atomic_add_fetch(&ctx->frames, 1, __ATOMIC_RELAXED);
+	ar9311_focus_account(ctx);
 	pipeline_common_rate_watch(&ctx->rate_watch, &ctx->config,
 		(uint32_t)len, wb_monotonic_us());
 }
@@ -1523,7 +1642,7 @@ static void ar9311_strips_rebalance(Ar9311RunnerContext *ctx, uint64_t now)
 
 static void ar9311_strips_report(Ar9311RunnerContext *ctx, uint64_t now)
 {
-	char qp[64], kbps[64];
+	char qp[64], kbps[64], focus[32] = "";
 	size_t qn = 0, kn = 0;
 	int k;
 
@@ -1538,12 +1657,15 @@ static void ar9311_strips_report(Ar9311RunnerContext *ctx, uint64_t now)
 		kn += (size_t)snprintf(kbps + kn, sizeof(kbps) - kn, "%s%u",
 			k ? "/" : "", ctx->strip_share[k]);
 	}
+	if (ctx->focus_on)
+		snprintf(focus, sizeof(focus), "; focus trim %.2f",
+			ctx->focus_trim);
 	pthread_mutex_unlock(&g_ar9311_rate_mutex);
 	if (ctx->strip_last_report_us && ctx->strip_t_n)
 		printf("> [ar9311] strips: %llu pictures in 10 s, first part ready "
 			"%+.2f ms, whole picture %+.2f ms after the camera's last "
 			"line (avg); QP %s at %s kbps; merge errors %llu, out of "
-			"step %llu, abandoned %llu\n",
+			"step %llu, abandoned %llu%s\n",
 			(unsigned long long)ctx->strip_t_n,
 			(double)ctx->strip_t_first_sum / (double)ctx->strip_t_n /
 				1000.0 - AR9311_STRIP_LAST_LINE_US / 1000.0,
@@ -1552,7 +1674,7 @@ static void ar9311_strips_report(Ar9311RunnerContext *ctx, uint64_t now)
 			qp, kbps,
 			(unsigned long long)ctx->strip_merge_errors,
 			(unsigned long long)ctx->strip_out_of_step,
-			(unsigned long long)ctx->strip_abandoned);
+			(unsigned long long)ctx->strip_abandoned, focus);
 	ctx->strip_t_first_sum = ctx->strip_t_whole_sum = ctx->strip_t_n = 0;
 	memset(ctx->strip_qp_report, 0, sizeof(ctx->strip_qp_report));
 	ctx->strip_qp_report_n = 0;
@@ -1615,6 +1737,7 @@ static int ar9311_run_strips(Ar9311RunnerContext *ctx)
 		now = wb_monotonic_us();
 		ar9311_strips_rebalance(ctx, now);
 		ar9311_strips_report(ctx, now);
+		ar9311_focus_tick(ctx, now);
 		if (now - ctx->last_frame_us > AR9311_STALL_MS * 1000ull) {
 			fprintf(stderr, "ERROR: [ar9311] no encoded frame for %d ms: "
 				"camera or encoder stalled\n", AR9311_STALL_MS);
@@ -1721,6 +1844,13 @@ static int ar9311_init(void *opaque)
 	if (ar9311_output_start(ctx) != 0)
 		return -1;
 	g_ar9311_runner = ctx;
+	/* Focus offsets, if the kernel takes them: fpv.roi* is supported only
+	 * then (venc_api asks for apply_roi_qp). */
+	if (ar9311_encoder_has_focus()) {
+		g_ar9311_apply_callbacks.apply_roi_qp = ar9311_apply_roi_qp;
+		if (ctx->config.fpv.roi_enabled)
+			(void)ar9311_apply_focus(ctx);
+	}
 	if (venc_api_register(&ctx->config, "ar9311", &g_ar9311_apply_callbacks,
 		NULL) != 0)
 		return -1;
@@ -1823,6 +1953,7 @@ static int ar9311_run(void *opaque)
 		    ar9311_reclaim_sources(ctx) != 0 ||
 		    ar9311_feed_encoder(ctx) != 0)
 			return -1;
+		ar9311_focus_tick(ctx, wb_monotonic_us());
 		if (wb_monotonic_us() - ctx->last_frame_us >
 		    AR9311_STALL_MS * 1000ull) {
 			fprintf(stderr, "ERROR: [ar9311] no encoded frame for %d ms: "

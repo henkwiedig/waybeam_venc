@@ -702,6 +702,17 @@ static int test_field_support_by_backend(void)
 	CHECK("roi qp supported maruko",
 		venc_api_field_supported_for_backend("maruko",
 			"fpv.roi_qp") == 1);
+	/* AR9311: the focus offsets of wave5 patch 0014 (the list answers
+	 * before the backend registers, the kernel's control after). */
+	CHECK("roi enabled supported ar9311",
+		venc_api_field_supported_for_backend("ar9311",
+			"fpv.roiEnabled") == 1);
+	CHECK("roi center supported ar9311",
+		venc_api_field_supported_for_backend("ar9311",
+			"fpv.roi_center") == 1);
+	CHECK("fpv noise level unsupported ar9311",
+		venc_api_field_supported_for_backend("ar9311",
+			"fpv.noise_level") == 0);
 	/* The two portable AE ceilings map onto CV610's exposure group with no
 	 * unit conversion (us and 22.10 gain, both documented in the SDK header
 	 * and confirmed on the live board).  The floors and the AWB pair are the

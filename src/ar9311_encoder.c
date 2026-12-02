@@ -40,6 +40,9 @@
 #ifndef V4L2_CID_WAVE5_REFRESH_STYLE
 #define V4L2_CID_WAVE5_REFRESH_STYLE (V4L2_CID_USER_WAVE5_BASE + 2)
 #endif
+#ifndef V4L2_CID_WAVE5_FOCUS_QP
+#define V4L2_CID_WAVE5_FOCUS_QP (V4L2_CID_USER_WAVE5_BASE + 3)
+#endif
 
 static int set_ctrl(int fd, uint32_t id, int32_t value, const char *name)
 {
@@ -351,6 +354,35 @@ int ar9311_encoder_has_sfs(void)
 int ar9311_encoder_has_refresh_map(void)
 {
 	return has_ctrl(V4L2_CID_WAVE5_REFRESH_STYLE);
+}
+
+int ar9311_encoder_has_focus(void)
+{
+	return has_ctrl(V4L2_CID_WAVE5_FOCUS_QP);
+}
+
+int ar9311_encoder_set_focus(Ar9311Encoder *enc, const int32_t *cols)
+{
+	/* A copy: the ioctl writes the values it took back. */
+	int32_t v[AR9311_ENCODER_FOCUS_COLUMNS];
+	struct v4l2_ext_control c;
+	struct v4l2_ext_controls cs;
+
+	memcpy(v, cols, sizeof(v));
+	memset(&c, 0, sizeof(c));
+	c.id = V4L2_CID_WAVE5_FOCUS_QP;
+	c.size = sizeof(v);
+	c.p_s32 = v;
+	memset(&cs, 0, sizeof(cs));
+	cs.which = V4L2_CTRL_WHICH_CUR_VAL;
+	cs.count = 1;
+	cs.controls = &c;
+	if (ioctl(enc->fd, VIDIOC_S_EXT_CTRLS, &cs) != 0) {
+		fprintf(stderr, "ERROR: [ar9311] encoder focus offsets: %s\n",
+			strerror(errno));
+		return -1;
+	}
+	return 0;
 }
 
 /* Set before STREAMON: the driver latches the schedule when the stream

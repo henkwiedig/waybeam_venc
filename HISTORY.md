@@ -1,5 +1,33 @@
 # History
 
+## [0.114.0] - 2026-12-02
+
+AR9311: **focus mode** (`fpv.roiEnabled` / `roiQp` / `roiSteps` /
+`roiCenter`, live), as on CV610. `contract_version` moves to **0.53.0**
+(additive).
+
+- **How.**  The same regions as the other backends
+  (`pipeline_common_roi_columns()`, new), as a QP offset per 32-pixel
+  column in the wave5 refresh map of builder kernel patch 0014
+  (`V4L2_CID_WAVE5_FOCUS_QP`).  It needs a refresh map
+  (`video0.refreshStyle` `rows` / `scattered`, so `racing` with `auto`);
+  otherwise `roiEnabled` logs that it has no effect.  Without the patch
+  the fields stay `supported:false`.  ar8030-transport's tx `-F 3000`
+  switches it, as on the Ascent.
+- **Rate.**  wave5's rate control does not make up for the map.  P1 bench,
+  flight footage, `scattered`, two strips: CV610's values for `roiQp -20`
+  (edges +20, ring +10, centre 0) delivered 0.75 / 1.12 / 1.41 / 2.15
+  Mbit/s at 1 / 2 / 3 / 6, and the centre lost detail.
+  `ar9311_focus_columns()` therefore shifts the regions until the bits a
+  column costs, 2^(-offset/6), average 1 (+14, +4, -6): 1.49 / 2.22 /
+  2.84 Mbit/s at 1 / 2 / 3, and 63 / 31 / 20 % more detail in the centre.
+  The rest is a trim on the encoders' rate while focus is on: once a
+  second, from what was delivered against the target
+  (`ar9311_focus_trim_step()`), back to 1 when focus switches.  Live,
+  tx `-F 3000 -x 2000`: 1.90-1.93 Mbit/s with focus off; on, it settled
+  within ~3 s at 2.00 ± 0.02 Mbit/s.
+- The strips report adds `focus trim` while focus is on.
+
 ## [0.113.0] - 2026-12-02
 
 AR9311: **`video0.refreshStyle`, how the intra refresh is coded**:
