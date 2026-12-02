@@ -47,7 +47,7 @@
     "stripOverlap": 1,
     "stripBalance": 100,
     "resilience": "off",
-    "refreshStyle": "classic",
+    "refreshStyle": "auto",
     "intraRefreshQp": 0,
     "zoomX": 0.5,
     "zoomY": 0.5,

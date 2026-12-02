@@ -97,8 +97,10 @@ the picture (wave5 cyclic intra refresh, `intra_refresh_mode` CTU rows).
   `V4L2_CID_MPEG_VIDEO_INTRA_REFRESH_PERIOD(_TYPE)` (cyclic) through a P1
   kernel patch. On a kernel without it, a refresh preset fails the encoder
   open and the message names the missing patch.
-- **Style** (`video0.refreshStyle`, restart, default `classic`): how the
-  refresh is coded.
+- **Style** (`video0.refreshStyle`, restart, default `auto`): how the
+  refresh is coded. `auto` is `scattered` with `racing` (and `sprint`, the
+  same refresh) and `classic` with the other presets
+  (`ar9311_refresh_style()`).
   - `classic` is the firmware's band of intra rows described above. The
     band is visibly softer than the inter-coded picture around it (bench,
     flight footage at 12 Mbit/s: 10.5 % less fine detail in a refreshed
@@ -118,14 +120,19 @@ the picture (wave5 cyclic intra refresh, `intra_refresh_mode` CTU rows).
     refreshed blocks 2.5 % less detail instead of 10.5 %, a late decoder
     clean after 15-19 frames (live: 9); `endurance` detail 1.03.
   - `scattered` refreshes CTUs spread over the whole picture instead of rows
-    (bench: -1.9 %, clean after 24-47 frames). For tests.
+    (bench: -1.9 %, clean after 24-47 frames). In flight (12-02, `racing`,
+    raw DVR) a refreshed block lost 0.5-1.5 % of its detail, in no band,
+    against 1.4-2.6 % in a band with `rows` and 5 / 9.5 % (top / bottom
+    strip) with `classic`; a decoder joining mid-stream was clean after a
+    median of 39 frames, against 15.5 with `rows` and ~78 with `classic`.
+    The pilot preferred it, hence `auto`.
   - The map changes the firmware's rate control: with the QP map on, its
     CU-level rate control stops, and only an offset on all the other CTUs
     moves the bitrate. With the rest 1 QP coarser, bench targets of 1-22
     Mbit/s came out 2-9 % over with `racing` and 10-14 % under with
     `endurance` (`classic` within 7 %).
   - On a kernel without patch 0013 `rows` and `scattered` log a warning and
-    run as `classic`.
+    run as `classic`; `auto` runs `classic` there without a warning.
 
 Measured on a P1 with `racing` at 14 Mbit/s: P-frames average 28 KB and
 peak at 39 KB, and the only I-frame is 51 KB. Over the radio for 60 s:

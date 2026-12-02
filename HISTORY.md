@@ -1,9 +1,10 @@
 # History
 
-## [0.102.0] - 2026-11-30
+## [0.102.0] - 2026-12-02
 
 AR9311: **`video0.refreshStyle`, how the intra refresh is coded**:
-`classic` (default, as before), `rows`, `scattered`.
+`auto` (default: `scattered` with `racing`, `classic` otherwise),
+`classic`, `rows`, `scattered`.
 `contract_version` moves to **0.45.0** (additive).
 
 - **Why.**  The "waves" pilots see sweeping down a P1 picture are the
@@ -21,12 +22,20 @@ AR9311: **`video0.refreshStyle`, how the intra refresh is coded**:
   period becomes the preset's heal window in pictures
   (`ar9311_encoder_refresh_map_plan()`): `racing` 9, `endurance` 30, the
   same in both strips, which now renew in step.  `scattered` spreads the
-  CTUs over the picture and is for tests.
+  CTUs over the picture.
 - **Bench** (P1, flight footage, two strips, 12 Mbit/s): refreshed blocks
   -2.5 % detail with `rows`, -1.9 % with `scattered`, against -10.5 %;
   a late decoder clean after 15-19 / 24-47 frames, against 69 in the top
   strip; `endurance` detail 1.03 against 0.59.  Live: `rows` clean after
   9 frames in both strips.
+- **Flight** (P1, 12-02, `racing`, from the raw DVR): a refreshed block lost
+  5 / 9.5 % of its detail with `classic` (top / bottom strip), 1.4-2.6 %
+  with `rows`, both in a band along the CTU row, and 0.5-1.5 % with
+  `scattered`, in no band.  A decoder joining mid-stream was clean after a
+  median of 15.5 frames with `rows`, 39 with `scattered`, ~78 with
+  `classic` (4 of 10 not within 90).  The pilot picked `scattered`, so
+  `auto` runs it with `racing` (and `sprint`, the same refresh); the other
+  presets keep `classic`.
 - **Bitrate.**  The QP map stops the firmware's CU-level rate control, and
   only the offset on all the other CTUs moves the bitrate.  Bench targets
   of 1 / 4 / 12 / 22 Mbit/s: `rows` with `racing` 1.09 / 4.22 / 12.41 /
@@ -34,7 +43,8 @@ AR9311: **`video0.refreshStyle`, how the intra refresh is coded**:
   / 4.06-4.07 / 12.04-12.06 / 21.92-22.04).  `endurance` with `rows` still
   keeps more fine detail than `classic` `racing` at the same target.
 - On a kernel without patch 0013 `rows` and `scattered` log a warning and
-  run as `classic`.  Restart-only; a developer row on the goggles.
+  run as `classic`; `auto` runs `classic` there quietly.  Restart-only; a
+  developer row on the goggles.
 
 ## [0.101.1] - 2026-11-27
 

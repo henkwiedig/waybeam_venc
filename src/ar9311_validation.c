@@ -55,8 +55,8 @@ static const char *validate_video(const VencConfig *cfg)
 	if (v->strip_balance > VENC_STRIP_BALANCE_MAX)
 		return "AR9311 video0.strip_balance must be 0..100";
 	if (venc_config_refresh_style(v->refresh_style) < 0)
-		return "AR9311 video0.refresh_style must be classic, rows or "
-			"scattered";
+		return "AR9311 video0.refresh_style must be auto, classic, rows "
+			"or scattered";
 	return NULL;
 }
 
@@ -82,6 +82,16 @@ static const char *validate_output(const VencConfig *cfg)
 int ar9311_resilience_offered(const char *name)
 {
 	return strcmp(name, "sprint") != 0 && strcmp(name, "patrol") != 0;
+}
+
+int ar9311_refresh_style(const char *name, int fast)
+{
+	int style = venc_config_refresh_style(name);
+
+	if (style != VENC_REFRESH_STYLE_AUTO)
+		return style;
+	return fast ? AR9311_ENCODER_REFRESH_SCATTERED :
+		AR9311_ENCODER_REFRESH_CLASSIC;
 }
 
 const char *ar9311_validate_config(const VencConfig *cfg)
