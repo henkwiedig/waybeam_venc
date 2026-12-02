@@ -241,7 +241,8 @@ typedef struct {
 	uint32_t strip_balance;    /* AR9311 strips: % of the strips' QP gap
 	                            * the bitrate shares close; 0 = shared by
 	                            * lines, 0..VENC_STRIP_BALANCE_MAX. */
-	char refresh_style[12];    /* AR9311 intra refresh: "classic" (the
+	char refresh_style[12];    /* AR9311 intra refresh: "auto" (the
+	                            * default, by preset), "classic" (the
 	                            * firmware's row band), "rows" or
 	                            * "scattered" (the builder's wave5 refresh
 	                            * map), see venc_config_refresh_style(). */
@@ -567,7 +568,9 @@ int venc_config_apply_resilience_preset(const char *name, VencConfigVideo *v);
 const char *venc_config_resilience_preset_name(size_t index);
 
 /* video0.refresh_style by name: 0 "classic", 1 "rows", 2 "scattered" (the
- * values of the builder wave5 refresh style control), -1 for anything else. */
+ * values of the builder wave5 refresh style control), VENC_REFRESH_STYLE_AUTO
+ * for "auto" (the backend picks by the preset), -1 for anything else. */
+#define VENC_REFRESH_STYLE_AUTO 3
 int venc_config_refresh_style(const char *name);
 
 /* Expand a framing preset name ("off" | "low"|"medium"|"high" stab presets |

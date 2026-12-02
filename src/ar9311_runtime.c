@@ -965,7 +965,9 @@ static int ar9311_prepare(void *opaque)
  * no such control, so intraRefreshQp is not read.
  *
  * video0.refreshStyle rows / scattered run the refresh map instead, over
- * the mode's heal window in pictures: 9 for racing, 30 for endurance.  The
+ * the mode's heal window in pictures: 9 for racing, 30 for endurance;
+ * auto (the default) is scattered for racing and classic otherwise
+ * (ar9311_refresh_style()).  The
  * strip encoders share the period, which then means the same in each
  * strip, so both are renewed in step.  Classic plans on the whole
  * picture's 17 rows: the 10- and 9-row strips get cycles of 10 and 9, and
@@ -978,21 +980,26 @@ static void ar9311_plan_refresh(Ar9311RunnerContext *ctx,
 	Ar9311RefreshPlan plan;
 	IntraRefreshDerived d;
 	IntraRefreshMode mode;
-	int style = venc_config_refresh_style(ctx->config.video0.refresh_style);
+	const char *name = ctx->config.video0.refresh_style;
+	int style;
 
 	memset(&plan, 0, sizeof(plan));
 	mode = intra_refresh_parse_mode(ctx->config.video0.intra_refresh_mode);
 	intra_refresh_compute(mode, AR9311_HEIGHT, AR9311_FPS,
 		ctx->config.video0.intra_refresh_lines, 0,
 		ctx->config.video0.gop_size, &d);
+	style = ar9311_refresh_style(name, mode == INTRA_MODE_FAST);
 	if (mode != INTRA_MODE_OFF && d.lines > 0 && d.total_rows > 0) {
+		/* auto falls back quietly: classic is what it ran before */
 		if (style != AR9311_ENCODER_REFRESH_CLASSIC &&
 		    !ar9311_encoder_has_refresh_map()) {
-			fprintf(stderr, "WARN: [ar9311] this kernel's wave5 has "
-				"no refresh map (builder patch 0013-media-wave5-"
-				"map-driven-intra-refresh): video0.refreshStyle %s "
-				"runs as classic\n",
-				ctx->config.video0.refresh_style);
+			if (venc_config_refresh_style(name) !=
+			    VENC_REFRESH_STYLE_AUTO)
+				fprintf(stderr, "WARN: [ar9311] this kernel's "
+					"wave5 has no refresh map (builder patch "
+					"0013-media-wave5-map-driven-intra-"
+					"refresh): video0.refreshStyle %s runs "
+					"as classic\n", name);
 			style = AR9311_ENCODER_REFRESH_CLASSIC;
 		}
 		if (style == AR9311_ENCODER_REFRESH_CLASSIC)

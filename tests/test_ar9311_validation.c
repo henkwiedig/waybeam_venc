@@ -171,9 +171,10 @@ static int test_validation(void)
 	failures += expect_config("ar9311_reject_strip_balance_101", &cfg, 0);
 
 	valid_config(&cfg);
-	failures += expect("ar9311_refresh_style_default_classic",
-		strcmp(cfg.video0.refresh_style, "classic") == 0,
+	failures += expect("ar9311_refresh_style_default_auto",
+		strcmp(cfg.video0.refresh_style, "auto") == 0,
 		cfg.video0.refresh_style);
+	failures += expect_config("ar9311_accept_refresh_style_auto", &cfg, 1);
 	snprintf(cfg.video0.refresh_style, sizeof(cfg.video0.refresh_style),
 		"scattered");
 	failures += expect_config("ar9311_accept_refresh_style_scattered", &cfg,
@@ -271,8 +272,22 @@ static int test_refresh_map_plan(void)
 		venc_config_refresh_style("classic") == 0 &&
 		venc_config_refresh_style("rows") == 1 &&
 		venc_config_refresh_style("scattered") == 2 &&
+		venc_config_refresh_style("auto") == VENC_REFRESH_STYLE_AUTO &&
 		venc_config_refresh_style("Rows") == -1 &&
 		venc_config_refresh_style(NULL) == -1, NULL);
+	/* auto: scattered with racing's heal window, classic otherwise; a
+	 * chosen style stays as it is */
+	failures += expect("ar9311_refresh_style_auto_by_preset",
+		ar9311_refresh_style("auto", 1) ==
+			AR9311_ENCODER_REFRESH_SCATTERED &&
+		ar9311_refresh_style("auto", 0) ==
+			AR9311_ENCODER_REFRESH_CLASSIC &&
+		ar9311_refresh_style("rows", 1) == 1 &&
+		ar9311_refresh_style("classic", 1) ==
+			AR9311_ENCODER_REFRESH_CLASSIC &&
+		ar9311_refresh_style("scattered", 0) ==
+			AR9311_ENCODER_REFRESH_SCATTERED &&
+		ar9311_refresh_style("columns", 1) == -1, NULL);
 	return failures;
 }
 

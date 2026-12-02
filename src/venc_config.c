@@ -194,7 +194,7 @@ void venc_config_defaults(VencConfig *cfg)
 	cfg->video0.strip_overlap = 1;
 	cfg->video0.strip_balance = 100;
 	safe_strcpy(cfg->video0.refresh_style,
-		sizeof(cfg->video0.refresh_style), "classic");
+		sizeof(cfg->video0.refresh_style), "auto");
 
 	/* intra refresh (video0) — disabled by default; mode-driven */
 	safe_strcpy(cfg->video0.intra_refresh_mode,
@@ -511,7 +511,7 @@ const char *venc_config_resilience_preset_name(size_t index)
 
 int venc_config_refresh_style(const char *name)
 {
-	static const char *const styles[] = { "classic", "rows", "scattered" };
+	static const char *const styles[] = { "classic", "rows", "scattered", "auto" };
 	int i;
 
 	for (i = 0; name && i < (int)(sizeof(styles) / sizeof(styles[0])); i++)

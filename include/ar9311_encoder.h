@@ -63,6 +63,7 @@ static inline void ar9311_encoder_refresh_plan(uint32_t height,
  * prediction, and takes the refresh period as the pictures per full refresh
  * (at most AR9311_ENCODER_REFRESH_MAP_MAX). */
 #define AR9311_ENCODER_REFRESH_CLASSIC 0  /* the firmware's row band */
+#define AR9311_ENCODER_REFRESH_SCATTERED 2  /* map, CTUs spread out */
 #define AR9311_ENCODER_REFRESH_MAP_MAX 120
 
 /** Plan the refresh map for a picture @p height (> 0) lines tall that should
