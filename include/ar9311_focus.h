@@ -16,12 +16,6 @@
 /* Clamped like CV610's cv610_apply_roi_qp(). */
 #define AR9311_FOCUS_QP_MAX 20
 
-/* The rate trim, a factor on the encoders' rate while focus is on: wave5's
- * rate control does not make up for the map, so ar9311_focus_trim_step()
- * keeps what is delivered at the target from what was delivered. */
-#define AR9311_FOCUS_TRIM_MIN 0.25
-#define AR9311_FOCUS_TRIM_MAX 1.5
-
 /** The focus offsets for @p cfg's fpv.roi*: @p cols (AR9311_ENCODER_FOCUS_
  *  COLUMNS of them) get CV610's regions (pipeline_common_roi_columns()), all
  *  shifted so that 2^(-offset/6), the bits a column costs against no offset,
@@ -34,11 +28,19 @@
  *  with all offsets 0. */
 int ar9311_focus_columns(const VencConfig *cfg, int32_t *cols);
 
-/** The next rate trim after a window in which the encoders delivered
- *  @p ratio times the target with @p trim on: 3/4 of the way to the trim
- *  that would have hit it, in factors of at most 4/3 a step, between
- *  AR9311_FOCUS_TRIM_MIN and _MAX; unchanged within 3 % (the encoder's own
- *  scatter) or for no measurement (@p ratio not above 0). */
-double ar9311_focus_trim_step(double trim, double ratio);
+/** The factor on the encoders' rate while focus is on, so that @p kbps is
+ *  what comes out: wave5's rate control does not make up for the map.  From
+ *  the P1 bench (12-02, scattered, two strips), where the shifted regions
+ *  delivered 1.49 / 1.11 / 0.95 times the target at 1 / 2 / 3 Mbit/s (at
+ *  1 Mbit/s the picture QP is ~46, the edges' +14 stops at 51 and the
+ *  centre's -6 still costs): 1/ratio, linear between, the 1 Mbit/s value
+ *  below.  Never above 1: focus must not ask the encoders for more than the
+ *  link was given.  Fixed on purpose: a trim that learnt from what was
+ *  delivered (0.103.0) read the encoders trailing a climbing rate as focus
+ *  under-delivering, sat at 1.5, and sent the next drop of the link 1.3-1.9x
+ *  the new rate (flights 12-03, 126-885 ms of latency).  Above ~3 Mbit/s the
+ *  map delivers less than asked (57 % at 15.5 Mbit/s); ar8030-transport's tx
+ *  switches focus off there. */
+double ar9311_focus_rate_factor(uint32_t kbps);
 
 #endif /* AR9311_FOCUS_H */

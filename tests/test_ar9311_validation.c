@@ -292,15 +292,17 @@ static int test_focus(void)
 	failures += expect("ar9311_focus_qp_clamped_20", c[0] == 14 &&
 		c[30] == -6, NULL);
 
-	failures += expect("ar9311_focus_trim_step",
-		ar9311_focus_trim_step(1.0, 1.02) == 1.0 &&
-		ar9311_focus_trim_step(1.0, 0.0) == 1.0 &&
-		ar9311_focus_trim_step(1.0, 1.49) == 0.75 &&
-		fabs(ar9311_focus_trim_step(1.0, 1.10) - pow(1.10, -0.75)) <
-			1e-9 &&
-		fabs(ar9311_focus_trim_step(1.0, 0.5) - 4.0 / 3.0) < 1e-9 &&
-		ar9311_focus_trim_step(1.4, 0.5) == AR9311_FOCUS_TRIM_MAX &&
-		ar9311_focus_trim_step(0.3, 2.0) == AR9311_FOCUS_TRIM_MIN, NULL);
+	/* 1/ratio of the 12-02 bench, never above 1: focus must not send the
+	 * link more than it was given */
+	failures += expect("ar9311_focus_rate_factor",
+		fabs(ar9311_focus_rate_factor(500) - 1.0 / 1.49) < 1e-9 &&
+		fabs(ar9311_focus_rate_factor(932) - 1.0 / 1.49) < 1e-9 &&
+		fabs(ar9311_focus_rate_factor(1000) - 1.0 / 1.49) < 1e-9 &&
+		fabs(ar9311_focus_rate_factor(1500) - 1.0 / 1.30) < 1e-9 &&
+		fabs(ar9311_focus_rate_factor(2000) - 1.0 / 1.11) < 1e-9 &&
+		ar9311_focus_rate_factor(2900) == 1.0 &&
+		ar9311_focus_rate_factor(3000) == 1.0 &&
+		ar9311_focus_rate_factor(15546) == 1.0, NULL);
 	return failures;
 }
 

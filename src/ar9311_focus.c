@@ -38,21 +38,25 @@ int ar9311_focus_columns(const VencConfig *cfg, int32_t *cols)
 	return 1;
 }
 
-double ar9311_focus_trim_step(double trim, double ratio)
+double ar9311_focus_rate_factor(uint32_t kbps)
 {
-	double f;
+	/* delivered / target with the shifted regions, P1 bench 12-02 */
+	static const struct {
+		double kbps, ratio;
+	} bench[] = { { 1000.0, 1.49 }, { 2000.0, 1.11 }, { 3000.0, 0.95 } };
+	const int n = (int)(sizeof(bench) / sizeof(bench[0]));
+	double k = (double)kbps, ratio = bench[n - 1].ratio, factor;
+	int i;
 
-	if (!(ratio > 0.0) || (ratio > 0.97 && ratio < 1.03))
-		return trim;
-	f = pow(ratio, -0.75);
-	if (f < 0.75)
-		f = 0.75;
-	if (f > 4.0 / 3.0)
-		f = 4.0 / 3.0;
-	trim *= f;
-	if (trim < AR9311_FOCUS_TRIM_MIN)
-		trim = AR9311_FOCUS_TRIM_MIN;
-	if (trim > AR9311_FOCUS_TRIM_MAX)
-		trim = AR9311_FOCUS_TRIM_MAX;
-	return trim;
+	if (k <= bench[0].kbps)
+		ratio = bench[0].ratio;
+	for (i = 1; i < n; i++)
+		if (k > bench[i - 1].kbps && k <= bench[i].kbps) {
+			ratio = bench[i - 1].ratio + (bench[i].ratio -
+				bench[i - 1].ratio) * (k - bench[i - 1].kbps) /
+				(bench[i].kbps - bench[i - 1].kbps);
+			break;
+		}
+	factor = 1.0 / ratio;
+	return factor > 1.0 ? 1.0 : factor;
 }

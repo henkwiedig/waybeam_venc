@@ -1,5 +1,36 @@
 # History
 
+## [0.103.1] - 2026-12-03
+
+AR9311 focus mode: a fixed rate factor, never above 1, instead of the
+learning trim.
+
+- **Flights 12-03 (P1, tx `-F 3000`, Open8030 and stock radio).**  The
+  trim learnt what was delivered against the target, but while the
+  link's rate climbs the encoders trail it (with or without focus), so it
+  sat at its 1.5 ceiling for most of a flight.  At the next drop of the
+  link the new, low rate went out 1.3-1.9x too large for 1-3 s.  7 of the
+  11 drops to the link's lowest rate spiked 126-885 ms (capture to
+  goggles); the 11-29 and 12-02 flights, focus off, same controller: 7
+  such drops, none above 60 ms.
+- **Why there is a factor at all.**  wave5's rate control picks the
+  picture QP as if the map were not there.  At 1 Mbit/s the picture QP is
+  ~46, the edges' +14 stops at 51 and the centre's -6 still costs, so the
+  map delivers 1.49x the target; 1.11x at 2, 0.95x at 3, 0.57x at
+  15.5 Mbit/s (P1 bench).
+- **Now.**  `ar9311_focus_rate_factor()`: 1/1.49 at 1 Mbit/s and below,
+  1/1.11 at 2, 1 from ~2.9, linear between, nothing learnt.  The strips
+  report shows `focus rate xN.NN`.  ar8030-transport's tx switches focus
+  off 1.5 s (was 5 s) after the rate is back above `-F`, so it does not
+  stay on at rates where the map under-delivers.
+- **P1 bench, the link dropped from MCS 12 to 1 four times by the
+  goggles' MCS range, tx `-C pi -F 3000` as flown:** 0.103.0 sent
+  1.66-2.01 Mbit/s in the second after each drop for a set 1.37, worst
+  latency 29-54 ms; 0.103.1 (+ the tx) 1.13-1.15, 24-31 ms.  Focus on at
+  a set rate of 6 Mbit/s or more: 15 s of 77 -> 4 s.  On that scene the
+  map delivered 1.11x at 1.37 Mbit/s, not the table's 1.35x, so focus
+  sends 83 % of the set rate there: the table errs on the safe side.
+
 ## [0.103.0] - 2026-12-02
 
 AR9311: **focus mode** (`fpv.roiEnabled` / `roiQp` / `roiSteps` /
