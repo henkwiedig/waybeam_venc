@@ -96,13 +96,10 @@ typedef struct {
 	uint32_t fps_divisor;
 	uint32_t feed_phase;
 	/* fpv.roi* focus (ar9311_focus.h).  map_refresh: the refresh map is on,
-	 * which focus needs.  While focus is on, focus_trim scales the encoders'
-	 * rate (g_ar9311_rate_mutex), and the window below, kept by the encode
-	 * loop, sets it from what was delivered against the target. */
+	 * which focus needs.  While focus is on, ar9311_focus_rate_factor()
+	 * scales the encoders' rate (g_ar9311_rate_mutex). */
 	int map_refresh;
 	int focus_on;
-	double focus_trim;
-	uint64_t focus_t0_us, focus_bytes0, focus_target_sum, focus_target_n;
 	int verbose;
 
 	uint64_t frames;
@@ -240,7 +237,8 @@ static int ar9311_set_rates(Ar9311RunnerContext *ctx, uint32_t kbps)
 
 	/* focus: the rate that delivers kbps with the focus map on */
 	if (ctx->focus_on)
-		rate = (uint32_t)((double)rate * ctx->focus_trim + 0.5);
+		rate = (uint32_t)((double)rate *
+			ar9311_focus_rate_factor(kbps) + 0.5);
 
 	if (ctx->strips)
 		return ar9311_strips_set_rates(ctx, rate);
@@ -263,8 +261,9 @@ static int ar9311_apply_bitrate(uint32_t kbps)
 }
 
 /* fpv.roi*, at start and live: the focus offsets on every encoder, and the
- * trim back to 1 whenever focus goes on or off.  Without the refresh map the
- * offsets would do nothing, so they stay 0 and the log says why. */
+ * rate again with or without ar9311_focus_rate_factor().  Without the
+ * refresh map the offsets would do nothing, so they stay 0 and the log says
+ * why. */
 static int ar9311_apply_focus(Ar9311RunnerContext *ctx)
 {
 	int32_t cols[AR9311_ENCODER_FOCUS_COLUMNS];
@@ -284,11 +283,11 @@ static int ar9311_apply_focus(Ar9311RunnerContext *ctx)
 			rc = -1;
 	pthread_mutex_lock(&g_ar9311_rate_mutex);
 	if (rc == 0 && on != ctx->focus_on) {
+		uint32_t kbps = __atomic_load_n(&ctx->live_bitrate,
+			__ATOMIC_ACQUIRE);
+
 		ctx->focus_on = on;
-		ctx->focus_trim = 1.0;
-		ctx->focus_t0_us = 0;
-		if (ar9311_set_rates(ctx, __atomic_load_n(&ctx->live_bitrate,
-		    __ATOMIC_ACQUIRE)) != 0)
+		if (ar9311_set_rates(ctx, kbps) != 0)
 			rc = -1;
 		if (on)
 			printf("> [ar9311] focus on: edges %+d, centre %+d QP "
@@ -310,57 +309,6 @@ static int ar9311_apply_roi_qp(int qp)
 
 	(void)qp;
 	return ctx ? ar9311_apply_focus(ctx) : -1;
-}
-
-/* Per published picture, on the encode loop: the target it was meant for. */
-static void ar9311_focus_account(Ar9311RunnerContext *ctx)
-{
-	if (!__atomic_load_n(&ctx->focus_on, __ATOMIC_ACQUIRE))
-		return;
-	ctx->focus_target_sum += __atomic_load_n(&ctx->live_bitrate,
-		__ATOMIC_ACQUIRE);
-	ctx->focus_target_n++;
-}
-
-/* Once a second while focus is on: the trim from what the last window
- * delivered against the targets of its pictures. */
-static void ar9311_focus_tick(Ar9311RunnerContext *ctx, uint64_t now)
-{
-	uint64_t bytes = __atomic_load_n(&ctx->bytes, __ATOMIC_RELAXED);
-	double delivered, target, trim;
-
-	if (!__atomic_load_n(&ctx->focus_on, __ATOMIC_ACQUIRE))
-		return;
-	if (!ctx->focus_t0_us) {
-		ctx->focus_t0_us = now;
-		ctx->focus_bytes0 = bytes;
-		ctx->focus_target_sum = ctx->focus_target_n = 0;
-		return;
-	}
-	if (now - ctx->focus_t0_us < 1000000ull)
-		return;
-	delivered = (double)(bytes - ctx->focus_bytes0) * 8.0 * 1000.0 /
-		(double)(now - ctx->focus_t0_us);
-	target = ctx->focus_target_n ?
-		(double)ctx->focus_target_sum / (double)ctx->focus_target_n : 0.0;
-	ctx->focus_t0_us = now;
-	ctx->focus_bytes0 = bytes;
-	ctx->focus_target_sum = ctx->focus_target_n = 0;
-	if (!(target > 0.0))
-		return;
-	pthread_mutex_lock(&g_ar9311_rate_mutex);
-	if (ctx->focus_on) {
-		trim = ar9311_focus_trim_step(ctx->focus_trim, delivered / target);
-		if (trim != ctx->focus_trim) {
-			ctx->focus_trim = trim;
-			(void)ar9311_set_rates(ctx, __atomic_load_n(
-				&ctx->live_bitrate, __ATOMIC_ACQUIRE));
-		}
-		if (__atomic_load_n(&ctx->verbose, __ATOMIC_ACQUIRE))
-			printf("> [ar9311] focus: %.0f of %.0f kbps, trim %.2f\n",
-				delivered, target, ctx->focus_trim);
-	}
-	pthread_mutex_unlock(&g_ar9311_rate_mutex);
 }
 
 /* video0.fps_divisor, live: one camera frame in N from the next one on, the
@@ -971,7 +919,6 @@ static void ar9311_publish_frame(Ar9311RunnerContext *ctx,
 	ar9311_observe_transport(ctx);
 	frames = __atomic_add_fetch(&ctx->frames, 1, __ATOMIC_RELAXED);
 	__atomic_add_fetch(&ctx->bytes, len, __ATOMIC_RELAXED);
-	ar9311_focus_account(ctx);
 	pipeline_common_rate_watch(&ctx->rate_watch, &ctx->config,
 		(uint32_t)len, wb_monotonic_us());
 	if (__atomic_load_n(&ctx->verbose, __ATOMIC_ACQUIRE) &&
@@ -1384,7 +1331,6 @@ static void ar9311_strips_publish(Ar9311RunnerContext *ctx, int k,
 		return;
 	ar9311_observe_transport(ctx);
 	__atomic_add_fetch(&ctx->frames, 1, __ATOMIC_RELAXED);
-	ar9311_focus_account(ctx);
 	pipeline_common_rate_watch(&ctx->rate_watch, &ctx->config,
 		(uint32_t)len, wb_monotonic_us());
 }
@@ -1658,8 +1604,9 @@ static void ar9311_strips_report(Ar9311RunnerContext *ctx, uint64_t now)
 			k ? "/" : "", ctx->strip_share[k]);
 	}
 	if (ctx->focus_on)
-		snprintf(focus, sizeof(focus), "; focus trim %.2f",
-			ctx->focus_trim);
+		snprintf(focus, sizeof(focus), "; focus rate x%.2f",
+			ar9311_focus_rate_factor(__atomic_load_n(
+				&ctx->live_bitrate, __ATOMIC_ACQUIRE)));
 	pthread_mutex_unlock(&g_ar9311_rate_mutex);
 	if (ctx->strip_last_report_us && ctx->strip_t_n)
 		printf("> [ar9311] strips: %llu pictures in 10 s, first part ready "
@@ -1737,7 +1684,6 @@ static int ar9311_run_strips(Ar9311RunnerContext *ctx)
 		now = wb_monotonic_us();
 		ar9311_strips_rebalance(ctx, now);
 		ar9311_strips_report(ctx, now);
-		ar9311_focus_tick(ctx, now);
 		if (now - ctx->last_frame_us > AR9311_STALL_MS * 1000ull) {
 			fprintf(stderr, "ERROR: [ar9311] no encoded frame for %d ms: "
 				"camera or encoder stalled\n", AR9311_STALL_MS);
@@ -1953,7 +1899,6 @@ static int ar9311_run(void *opaque)
 		    ar9311_reclaim_sources(ctx) != 0 ||
 		    ar9311_feed_encoder(ctx) != 0)
 			return -1;
-		ar9311_focus_tick(ctx, wb_monotonic_us());
 		if (wb_monotonic_us() - ctx->last_frame_us >
 		    AR9311_STALL_MS * 1000ull) {
 			fprintf(stderr, "ERROR: [ar9311] no encoded frame for %d ms: "
