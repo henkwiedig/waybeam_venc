@@ -34,7 +34,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <linux/dma-buf.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
 #include <sys/timerfd.h>
+#include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -203,6 +208,320 @@ static uint32_t ar9311_fps_divisor(const Ar9311RunnerContext *ctx)
 
 /* Under video0.fps_divisor, whether this camera frame is left out (one in N
  * goes to the encoders). */
+/* Analog TX test tap (AR8030 analog TX bench): with WAYBEAM_ATX_TAP set to a
+ * unix datagram socket path, every camera frame (at most one per 30 ms) goes
+ * there as I420, WAYBEAM_ATX_TAP_SIZE (WxH, default 160x120, at most 320x240),
+ * luma as 2x2 means around each point, chroma nearest, from the mapped buffer.
+ * Nothing happens without the variable; a send nobody receives is dropped. */
+#define ATX_TAP_WMAX 320
+#define ATX_TAP_HMAX 240
+static struct {
+	int init, fd;
+	uint32_t w, h;
+	struct sockaddr_un to;
+	const uint8_t *map[AR9311_CAPTURE_MAX_BUFS][AR9311_CAPTURE_MAX_PLANES];
+	uint64_t last_us;
+	uint8_t frame[ATX_TAP_WMAX * ATX_TAP_HMAX * 3 / 2];
+} atx_tap = {.fd = -1};
+
+/* Field tap (WAYBEAM_ATX_FIELDS=W, e.g. 720): every camera frame becomes one NTSC field in the shared memory
+ * /atx_fields, parity alternating frame by frame: the 240 source rows of that field's lines of a 480-line picture,
+ * each resampled to W luma and W/2 chroma pixels ([1 2 1] across, chroma per row), WAYBEAM_ATX_CROP=4:3 takes the
+ * middle 4:3 of the frame (default all of it). Only the rows a field shows are read (~55 MB/s at 60 fps). The
+ * reader (atxsamp -F) takes the newest field of the parity it is about to send. */
+#define ATXF_SLOTS 4
+#define ATXF_ROWS 240
+#define ATXF_WMAX 960
+struct atxf_hdr {
+	uint32_t magic, w, rows, slots, slot_bytes, data_off;
+	volatile uint32_t latest, frames;
+	volatile uint32_t seq[ATXF_SLOTS], parity[ATXF_SLOTS];
+	volatile uint64_t ts_us[ATXF_SLOTS];
+};
+static struct {
+	int init, on;
+	uint32_t w, crop_x, crop_w, n, t_sum, t_max;
+	struct atxf_hdr *h;
+	uint8_t *data;
+	uint16_t cy[ATXF_WMAX], cc[ATXF_WMAX / 2];
+} atxf;
+#include <arm_neon.h>
+/* the camera buffers map uncached: copy rows in 64-byte loads (WAYBEAM_ATX_COPY=neon) or memcpy */
+static int atxf_neon = -1;
+static void atxf_copy(uint8_t *d, const uint8_t *s, size_t n)
+{
+	if (atxf_neon < 0) { const char *e = getenv("WAYBEAM_ATX_COPY"); atxf_neon = e && !strcmp(e, "neon"); }
+	if (!atxf_neon) { memcpy(d, s, n); return; }
+	size_t i = 0;
+	for (; i + 64 <= n; i += 64) vst1q_u8_x4(d + i, vld1q_u8_x4(s + i));
+	for (; i < n; i++) d[i] = s[i];
+}
+static uint64_t atxf_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000000000u + (uint64_t)t.tv_nsec; }
+static uint64_t atxf_t[3];   /* ns: syncs, copies, filters */
+/* The hardware scaler (ar_scaler.ko, /dev/arscaler; ml_mmzheap.ko, /dev/dma_heap/mmz): the frame scaled to W x 480
+ * into an mmz buffer (cached for the CPU) in one call, then the field's rows copied out. The camera buffers map
+ * uncached: reading their rows took ~13 ms a field (73 MB/s), filtering 7 more. */
+struct atxf_heap_alloc { uint64_t len; uint32_t fd, fd_flags; uint64_t heap_flags; };
+struct atxf_sop { uint32_t srcphy, srcw, srch, srcstride, crop_x, crop_y, cropw, croph, dstphy, dstw, dsth, dststride, channels, control, interp, ctrl3c; };
+struct atxf_dop { int32_t src_fd, dst_fd; uint32_t src_off, dst_off; struct atxf_sop op; };
+struct atxf_dbatch { uint32_t count, reserved; struct atxf_dop ops[8]; };
+#define ATXF_HEAP_ALLOC _IOWR('H', 0x0, struct atxf_heap_alloc)
+#define ATXF_SCALER_BATCH _IOWR('Z', 4, struct atxf_dbatch)
+#define ATXF_SCALER_FREQ _IOWR('Z', 2, int)
+#define ATXF_CMAP_SET _IOW('A', 0x01, int)
+static struct { int tried, sc, buf, cached; uint8_t *map; uint32_t cstride, size; } atxs;
+/* the mmz heap maps write-combine (reads ~65 MB/s): /dev/atx_cmap (atx_cmap.ko) gives a cacheable view, which the
+ * reader invalidates before each read (DC CIVAC, allowed at EL0; the line size from CTR_EL0) */
+static void atxf_inval(const void *p, size_t n)
+{
+	uint64_t ctr;
+	__asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
+	const uintptr_t line = 4u << ((ctr >> 16) & 15);
+	for (uintptr_t a = (uintptr_t)p & ~(line - 1), e = (uintptr_t)p + n; a < e; a += line)
+		__asm__ volatile("dc civac, %0" :: "r"(a) : "memory");
+	__asm__ volatile("dsb sy" ::: "memory");
+}
+static int atxf_scaler_open(uint32_t w)
+{
+	atxs.tried = 1; atxs.sc = atxs.buf = -1;
+	const char *e = getenv("WAYBEAM_ATX_SCALER");
+	if (e && !strcmp(e, "0")) return -1;
+	atxs.sc = open("/dev/arscaler", O_RDWR | O_CLOEXEC);
+	int heap = open("/dev/dma_heap/mmz", O_RDWR | O_CLOEXEC);
+	if (atxs.sc < 0 || heap < 0) { if (heap >= 0) close(heap); if (atxs.sc >= 0) close(atxs.sc); atxs.sc = -1; return -1; }
+	atxs.cstride = ((w / 2) + 15) & ~15u;
+	atxs.size = w * 480 + 2 * atxs.cstride * 240;
+	struct atxf_heap_alloc a = {.len = atxs.size, .fd_flags = O_RDWR | O_CLOEXEC};
+	if (ioctl(heap, ATXF_HEAP_ALLOC, &a)) { perror("[ar9311] atx fields: mmz"); close(heap); close(atxs.sc); atxs.sc = -1; return -1; }
+	close(heap);
+	atxs.buf = (int)a.fd;
+	void *m = MAP_FAILED;
+	int cm = open("/dev/atx_cmap", O_RDWR | O_CLOEXEC);
+	if (cm >= 0 && !ioctl(cm, ATXF_CMAP_SET, &atxs.buf)) {
+		m = mmap(NULL, atxs.size, PROT_READ, MAP_SHARED, cm, 0);
+		if (m != MAP_FAILED) atxs.cached = 1;
+	}
+	if (cm >= 0) close(cm);
+	if (m == MAP_FAILED) m = mmap(NULL, atxs.size, PROT_READ | PROT_WRITE, MAP_SHARED, atxs.buf, 0);
+	if (m == MAP_FAILED) { perror("[ar9311] atx fields: mmz map"); close(atxs.buf); close(atxs.sc); atxs.sc = atxs.buf = -1; return -1; }
+	atxs.map = m;
+	const char *mhz = getenv("WAYBEAM_ATX_SCALER_MHZ");
+	int freq = mhz ? atoi(mhz) : 600;
+	if (freq > 0 && ioctl(atxs.sc, ATXF_SCALER_FREQ, &freq)) perror("[ar9311] atx fields: scaler frequency");
+	printf("> [ar9311] atx fields: scaler at %d, mmz %s\n", freq, atxs.cached ? "cached view (atx_cmap)" : "write-combine");
+	return 0;
+}
+static void atxf_row(uint8_t *out, const uint8_t *src, uint32_t n_out, const uint16_t *c, uint32_t n_src)
+{
+	for (uint32_t x = 0; x < n_out; x++) {
+		const uint32_t m = c[x], l = m ? m - 1 : m, r = m + 1 < n_src ? m + 1 : m;
+		out[x] = (uint8_t)((src[l] + 2 * src[m] + src[r] + 2) >> 2);
+	}
+}
+static void ar9311_atx_fields(Ar9311RunnerContext *ctx, int index, uint64_t ts_us)
+{
+	const Ar9311Geometry *g = &ctx->capture.geo;
+	if (!atxf.init) {
+		atxf.init = 1;
+		const char *e = getenv("WAYBEAM_ATX_FIELDS"), *crop = getenv("WAYBEAM_ATX_CROP");
+		uint32_t w = e ? (uint32_t)atoi(e) : 0;
+		if (!w || w > ATXF_WMAX || (w & 1) || g->planes < 3) return;
+		atxf.crop_w = crop && !strcmp(crop, "4:3") ? g->height * 4 / 3 : g->width;
+		if (atxf.crop_w > g->width) atxf.crop_w = g->width;
+		atxf.crop_w &= ~3u; atxf.crop_x = ((g->width - atxf.crop_w) / 2) & ~1u;
+		const uint32_t slot = ATXF_ROWS * w * 2, off = 4096, total = off + ATXF_SLOTS * slot;
+		int fd = shm_open("/atx_fields", O_CREAT | O_RDWR, 0666);
+		if (fd < 0 || ftruncate(fd, total)) { perror("[ar9311] atx fields shm"); if (fd >= 0) close(fd); return; }
+		void *m = mmap(NULL, total, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+		close(fd);
+		if (m == MAP_FAILED) { perror("[ar9311] atx fields mmap"); return; }
+		atxf.h = m; atxf.data = (uint8_t *)m + off; atxf.w = w;
+		memset((void *)atxf.h, 0, sizeof *atxf.h);
+		atxf.h->w = w; atxf.h->rows = ATXF_ROWS; atxf.h->slots = ATXF_SLOTS; atxf.h->slot_bytes = slot; atxf.h->data_off = off;
+		atxf.h->latest = ATXF_SLOTS - 1;
+		for (uint32_t x = 0; x < w; x++) atxf.cy[x] = (uint16_t)(((2 * x + 1) * atxf.crop_w) / (2 * w));
+		for (uint32_t x = 0; x < w / 2; x++) atxf.cc[x] = (uint16_t)(((2 * x + 1) * (atxf.crop_w / 2)) / w);
+		__sync_synchronize();
+		atxf.h->magic = 0x46585441u;   /* "ATXF" */
+		atxf.on = 1;
+		printf("> [ar9311] atx fields: %ux%u a field from %ux%u (crop %u at %u), shm /atx_fields\n",
+			w, ATXF_ROWS, g->width, g->height, atxf.crop_w, atxf.crop_x);
+	}
+	if (!atxf.on) return;
+	for (int p = 0; p < 3; p++) {
+		if (!atx_tap.map[index][p]) {
+			void *m = mmap(NULL, g->sizeimage[p], PROT_READ, MAP_SHARED, ctx->capture.dmabuf[index][p], 0);
+			if (m == MAP_FAILED) { perror("[ar9311] atx fields mmap"); atxf.on = 0; return; }
+			atx_tap.map[index][p] = m;
+		}
+	}
+	struct timespec t0, t1;
+	clock_gettime(CLOCK_MONOTONIC, &t0);
+	uint64_t q0 = atxf_ns();
+	for (int p = 0; p < 3; p++) {
+		struct dma_buf_sync sync = {DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ};
+		(void)ioctl(ctx->capture.dmabuf[index][p], DMA_BUF_IOCTL_SYNC, &sync);
+	}
+	atxf_t[0] += atxf_ns() - q0;
+	const uint32_t par = atxf.h->frames & 1, s = (atxf.h->latest + 1) % ATXF_SLOTS, w = atxf.w, wc = w / 2;
+	atxf.h->seq[s] = 0;
+	__sync_synchronize();
+	uint8_t *Y = atxf.data + (size_t)s * atxf.h->slot_bytes, *U = Y + ATXF_ROWS * w, *V = U + ATXF_ROWS * wc;
+	if (!atxs.tried) {
+		if (!atxf_scaler_open(w)) printf("> [ar9311] atx fields: hardware scaler, %ux480 in mmz\n", w);
+		else printf("> [ar9311] atx fields: no scaler, software rows\n");
+		fflush(stdout);
+	}
+	if (atxs.sc >= 0) {
+		struct atxf_dbatch b = {.count = 3};
+		for (int p = 0; p < 3; p++) {
+			const uint32_t div = p ? 2 : 1;
+			struct atxf_dop *o = &b.ops[p];
+			o->src_fd = ctx->capture.dmabuf[index][p]; o->dst_fd = atxs.buf; o->src_off = 0;
+			o->dst_off = p == 0 ? 0 : p == 1 ? w * 480 : w * 480 + atxs.cstride * 240;
+			o->op.srcw = g->width / div; o->op.srch = g->height / div; o->op.srcstride = g->bytesperline[p];
+			o->op.crop_x = atxf.crop_x / div; o->op.crop_y = 0; o->op.cropw = atxf.crop_w / div; o->op.croph = g->height / div;
+			o->op.dstw = w / div; o->op.dsth = 480 / div; o->op.dststride = p ? atxs.cstride : w;
+			o->op.channels = 1;
+		}
+		uint64_t q1 = atxf_ns();
+		if (ioctl(atxs.sc, ATXF_SCALER_BATCH, &b)) {
+			perror("[ar9311] atx fields: scaler (software rows from now)");
+			close(atxs.sc); atxs.sc = -1;
+		} else {
+			struct dma_buf_sync sy = {DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ};
+			(void)ioctl(atxs.buf, DMA_BUF_IOCTL_SYNC, &sy);
+			if (atxs.cached) atxf_inval(atxs.map, atxs.size);
+			uint64_t q2 = atxf_ns();
+			for (uint32_t r = 0; r < ATXF_ROWS; r++) {
+				memcpy(Y + r * w, atxs.map + (size_t)(2 * r + par) * w, w);
+				memcpy(U + r * wc, atxs.map + w * 480 + (size_t)r * atxs.cstride, wc);
+				memcpy(V + r * wc, atxs.map + w * 480 + atxs.cstride * 240 + (size_t)r * atxs.cstride, wc);
+			}
+			sy.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ;
+			(void)ioctl(atxs.buf, DMA_BUF_IOCTL_SYNC, &sy);
+			atxf_t[1] += q2 - q1; atxf_t[2] += atxf_ns() - q2;
+			goto published;
+		}
+	}
+	static uint8_t row[4096], rowc[2][2048];
+	for (uint32_t r = 0; r < ATXF_ROWS; r++) {
+		const uint32_t y = 2 * r + par;                       /* the line of the 480-line picture */
+		uint32_t sy = ((2 * y + 1) * g->height) / (2 * 2 * ATXF_ROWS);
+		if (sy >= g->height) sy = g->height - 1;
+		const uint32_t sc = sy / 2;
+		uint64_t q1 = atxf_ns();
+		atxf_copy(row, atx_tap.map[index][0] + (size_t)sy * g->bytesperline[0] + atxf.crop_x, atxf.crop_w);
+		atxf_copy(rowc[0], atx_tap.map[index][1] + (size_t)sc * g->bytesperline[1] + atxf.crop_x / 2, atxf.crop_w / 2);
+		atxf_copy(rowc[1], atx_tap.map[index][2] + (size_t)sc * g->bytesperline[2] + atxf.crop_x / 2, atxf.crop_w / 2);
+		uint64_t q2 = atxf_ns();
+		atxf_row(Y + r * w, row, w, atxf.cy, atxf.crop_w);
+		atxf_row(U + r * wc, rowc[0], wc, atxf.cc, atxf.crop_w / 2);
+		atxf_row(V + r * wc, rowc[1], wc, atxf.cc, atxf.crop_w / 2);
+		atxf_t[1] += q2 - q1; atxf_t[2] += atxf_ns() - q2;
+	}
+published:
+	for (int p = 0; p < 3; p++) {
+		struct dma_buf_sync sync = {DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ};
+		(void)ioctl(ctx->capture.dmabuf[index][p], DMA_BUF_IOCTL_SYNC, &sync);
+	}
+	atxf.h->parity[s] = par; atxf.h->ts_us[s] = ts_us;
+	__sync_synchronize();
+	atxf.h->seq[s] = atxf.h->frames + 1;
+	__sync_synchronize();
+	atxf.h->latest = s; atxf.h->frames++;
+	clock_gettime(CLOCK_MONOTONIC, &t1);
+	const uint32_t us = (uint32_t)((t1.tv_sec - t0.tv_sec) * 1000000 + (t1.tv_nsec - t0.tv_nsec) / 1000);
+	atxf.t_sum += us; if (us > atxf.t_max) atxf.t_max = us;
+	if (++atxf.n == 300) {
+		printf("> [ar9311] atx fields: %u us a field (max %u): syncs %llu, copies/scaler %llu, filters/rows %llu us (%s copy)\n", atxf.t_sum / atxf.n, atxf.t_max,
+		       (unsigned long long)(atxf_t[0] / 1000 / atxf.n), (unsigned long long)(atxf_t[1] / 1000 / atxf.n), (unsigned long long)(atxf_t[2] / 1000 / atxf.n), atxf_neon > 0 ? "neon" : "memcpy");
+		atxf_t[0] = atxf_t[1] = atxf_t[2] = 0;
+		fflush(stdout);
+		atxf.n = atxf.t_sum = atxf.t_max = 0;
+	}
+}
+
+static void ar9311_atx_tap(Ar9311RunnerContext *ctx, int index, uint64_t ts_us)
+{
+	if (getenv("WAYBEAM_ATX_FIELDS")) { ar9311_atx_fields(ctx, index, ts_us); return; }
+	const Ar9311Geometry *g = &ctx->capture.geo;
+	const char *path;
+	int p;
+
+	if (!atx_tap.init) {
+		atx_tap.init = 1;
+		path = getenv("WAYBEAM_ATX_TAP");
+		const char *size = getenv("WAYBEAM_ATX_TAP_SIZE");
+		unsigned w = 160, h = 120;
+		if (size && sscanf(size, "%ux%u", &w, &h) != 2) { w = 160; h = 120; }
+		if (w > ATX_TAP_WMAX || h > ATX_TAP_HMAX || w < 16 || h < 16 || (w | h) & 1) { w = 160; h = 120; }
+		atx_tap.w = w; atx_tap.h = h;
+		if (path && strlen(path) < sizeof(atx_tap.to.sun_path)) {
+			atx_tap.fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK, 0);
+			int sb = (int)(w * h * 3 / 2 + 4096);
+			(void)setsockopt(atx_tap.fd, SOL_SOCKET, SO_SNDBUF, &sb, sizeof sb);
+			atx_tap.to.sun_family = AF_UNIX;
+			strcpy(atx_tap.to.sun_path, path);
+		}
+	}
+	if (atx_tap.fd < 0 || g->planes < 3 || ts_us - atx_tap.last_us < 30000)
+		return;
+	atx_tap.last_us = ts_us;
+	for (p = 0; p < 3; p++) {
+		if (!atx_tap.map[index][p]) {
+			void *m = mmap(NULL, g->sizeimage[p], PROT_READ, MAP_SHARED,
+				ctx->capture.dmabuf[index][p], 0);
+			if (m == MAP_FAILED) {
+				perror("[ar9311] atx tap mmap");
+				close(atx_tap.fd);
+				atx_tap.fd = -1;
+				return;
+			}
+			atx_tap.map[index][p] = m;
+		}
+	}
+	for (p = 0; p < 3; p++) {
+		struct dma_buf_sync sync = {DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ};
+		(void)ioctl(ctx->capture.dmabuf[index][p], DMA_BUF_IOCTL_SYNC, &sync);
+	}
+	const uint32_t tw = atx_tap.w, th = atx_tap.h;
+	/* the two source rows copied in bulk first: single-byte reads of the mapped buffer cost ~85 % of a core at
+	 * 320x240 (the mapping reads slowly); memcpy moves it in wide loads */
+	static uint8_t rows[2][4096];
+	const size_t rw = g->width < sizeof rows[0] ? g->width : sizeof rows[0];
+	for (uint32_t y = 0; y < th; y++) {
+		uint32_t sy = (2 * y + 1) * g->height / (2 * th);
+		if (sy + 1 >= g->height) sy = g->height - 2;
+		const uint8_t *m0 = atx_tap.map[index][0] + (size_t)sy * g->bytesperline[0];
+		memcpy(rows[0], m0, rw); memcpy(rows[1], m0 + g->bytesperline[0], rw);
+		const uint8_t *r0 = rows[0], *r1 = rows[1];
+		for (uint32_t x = 0; x < tw; x++) {
+			uint32_t sx = (2 * x + 1) * g->width / (2 * tw);
+			if (sx + 1 >= rw) sx = (uint32_t)rw - 2;
+			atx_tap.frame[y * tw + x] = (uint8_t)((r0[sx] + r0[sx + 1] + r1[sx] + r1[sx + 1] + 2) >> 2);
+		}
+	}
+	for (p = 1; p < 3; p++) {
+		uint8_t *out = atx_tap.frame + tw * th + (p - 1) * (tw * th / 4);
+		for (uint32_t y = 0; y < th / 2; y++) {
+			const uint8_t *src = atx_tap.map[index][p] +
+				(size_t)((2 * y + 1) * (g->height / 2) / th) * g->bytesperline[p];
+			const size_t cw = g->width / 2 < sizeof rows[0] ? g->width / 2 : sizeof rows[0];
+			memcpy(rows[0], src, cw);
+			const uint8_t *row = rows[0];
+			for (uint32_t x = 0; x < tw / 2; x++)
+				out[y * (tw / 2) + x] = row[(2 * x + 1) * (g->width / 2) / tw];
+		}
+	}
+	for (p = 0; p < 3; p++) {
+		struct dma_buf_sync sync = {DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ};
+		(void)ioctl(ctx->capture.dmabuf[index][p], DMA_BUF_IOCTL_SYNC, &sync);
+	}
+	(void)sendto(atx_tap.fd, atx_tap.frame, (size_t)tw * th * 3 / 2, 0,
+		(const struct sockaddr *)&atx_tap.to, sizeof(atx_tap.to));
+}
+
 static int ar9311_frame_decimated(Ar9311RunnerContext *ctx)
 {
 	const uint32_t divisor = ar9311_fps_divisor(ctx);
@@ -1505,6 +1824,7 @@ static int ar9311_strips_feed(Ar9311RunnerContext *ctx)
 				return -1;
 			continue;
 		}
+		ar9311_atx_tap(ctx, index, ts);
 		memset(&ctx->strip_frame[index], 0, sizeof(ctx->strip_frame[0]));
 		ctx->strip_frame[index].used = 1;
 		ctx->strip_frame[index].index = index;
@@ -1839,6 +2159,7 @@ static int ar9311_feed_encoder(Ar9311RunnerContext *ctx)
 				return -1;
 			continue;
 		}
+		ar9311_atx_tap(ctx, index, capture_us);
 		if (ar9311_encoder_queue_source(&ctx->encoder, index,
 			ctx->capture.dmabuf[index], capture_us) != 0)
 			return -1;
