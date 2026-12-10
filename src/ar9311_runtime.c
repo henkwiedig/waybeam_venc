@@ -1479,6 +1479,14 @@ static void ar9311_plan_sfs(Ar9311RunnerContext *ctx,
 	int on = ctx->config.video0.sub_frame_sync;
 
 	ctx->pts_offset_us = 0;
+	if (on && getenv("WAYBEAM_ATX_FIELDS")) {
+		/* The analog TX field tap scales the whole frame (12 ms): from a
+		 * buffer the camera still writes (CVISP depth 1) its stripes caught
+		 * up with the camera's lines, and moving pictures showed a stepped
+		 * seam between two frames. */
+		printf("> [ar9311] atx fields: whole camera frames, sub-frame sync off\n");
+		on = 0;
+	}
 	if (on && params->flip) {
 		fprintf(stderr, "WARNING: [ar9311] image.flip turns the picture in "
 			"the encoder, which reads the frame bottom-up; sub-frame "
